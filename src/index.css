@@ -1,0 +1,96 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-ink: #0A0A0A;
+  --color-ink-muted: #525252;
+  --color-ink-subtle: #737373;
+  --color-canvas: #FFFFFF;
+  --color-surface: #FAFAFA;
+  --color-border-hairline: #E5E5E5;
+  --color-brand: #FF6B1A;
+  --color-brand-hover: #E55A0F;
+  --color-brand-soft: #FFF4ED;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    font-family: var(--font-sans);
+    background-color: #FFFFFF;
+    color: #0A0A0A;
+    color-scheme: light;
+  }
+
+  body {
+    margin: 0;
+    background-color: #FFFFFF;
+    color: #0A0A0A;
+    overflow-x: hidden;
+  }
+
+  button,
+  [role="button"] {
+    cursor: pointer;
+  }
+
+  *:focus-visible {
+    outline: 2px solid #FF6B1A;
+    outline-offset: 2px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+@keyframes metamate-marquee {
+  0% {
+    transform: translateX(0);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+.animate-metamate-marquee {
+  animation: metamate-marquee 28s linear infinite;
+}
+
+.animate-metamate-marquee:hover {
+  animation-play-state: paused;
+}
+
+@keyframes metamate-wave {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.animate-metamate-wave {
+  transform-origin: center;
+  animation: metamate-wave 1.1s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

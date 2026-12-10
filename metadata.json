@@ -1,0 +1,6 @@
+{
+  "name": "MetaMate",
+  "description": "Autonomous AI Sales & Product Demonstration Agent. Your AI. Your Product. Your Next Customer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

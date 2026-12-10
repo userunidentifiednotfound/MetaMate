@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MetaMate — Autonomous AI Sales &amp; Product Demonstration Agent</title>
+    <meta
+      name="description"
+      content="An intelligent AI agent that learns your product, joins meetings, delivers live demonstrations and helps convert prospects into customers."
+    />
+    <meta property="og:title" content="MetaMate — Your Next Best Salesperson Is AI" />
+    <meta
+      property="og:description"
+      content="Your AI. Your Product. Your Next Customer. Autonomous product demonstrations and sales intelligence for modern teams."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      window.addEventListener(
+        'error',
+        function (event) {
+          var src = (event && event.filename) || '';
+          if (typeof src === 'string' && src.indexOf('chrome-extension://') === 0) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+          }
+        },
+        true
+      );
+    </script>
+  </head>
+  <body class="bg-white text-[#0A0A0A] antialiased selection:bg-[#FF6B1A]/15 selection:text-[#0A0A0A]">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
