@@ -1,24 +1,29 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   Activity,
   AlertTriangle,
   ArrowLeft,
+  Calendar,
   Check,
   CheckCircle2,
   Copy,
   CornerDownLeft,
+  Cpu,
   ExternalLink,
   FileText,
+  Globe,
   Hand,
   Keyboard,
   Loader2,
+  Mail,
   Mic,
   MicOff,
   Monitor,
   MonitorOff,
   MousePointerClick,
   Pause,
+  PhoneIncoming,
   Play,
   Radio,
   RefreshCw,
@@ -36,12 +41,17 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { phase2Api } from '../../services/phase2Api';
 import { phase3Api } from '../../services/phase3Api';
-import type {
-  AgentRole,
-  ApprovalRequestRecord,
-  CompanyProductRecord,
-  DemoAppRecord,
+import { FemalePresenter3D } from '../../components/meeting/FemalePresenter3D';
+import {
+  SPEECH_LANGUAGES,
+  type AgentRole,
+  type ApprovalRequestRecord,
+  type CompanyProductRecord,
+  type DemoAppRecord,
+  type EmailDispatchRecord,
+  type SpecialistAgentState,
 } from '../../types/metamate';
 
 type ExecutionEngine = 'instant_room' | 'browser_bridge' | 'local_playwright' | 'server_playwright';
@@ -212,7 +222,15 @@ function base64Pcm16ToFloat32(base64: string): Float32Array {
 }
 
 export function LiveMeetingConsolePage() {
-  const { notify, state } = useApp();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const {
+    notify,
+    state,
+    humanJoinRequests,
+    emailDispatches,
+    resolveHumanJoinRequest,
+    scheduleManualMeeting,
+  } = useApp();
 
   // Diagnostics & Configuration State
   const [engine, setEngine] = useState<ExecutionEngine>('instant_room');
@@ -231,15 +249,37 @@ export function LiveMeetingConsolePage() {
   const [companyId, setCompanyId] = useState('co-metamate-self');
   const [agentRole, setAgentRole] = useState<AgentRole>(state.agent.role || 'Sales Manager');
   const [voiceName, setVoiceName] = useState('Kore');
+  const [language, setLanguage] = useState(
+    () => state.agent.preferredLanguage || state.settings.aiLanguage || 'English (US)'
+  );
+  const [inviteEmails, setInviteEmails] = useState('');
   const [selectedInputDeviceId, setSelectedInputDeviceId] = useState<string>('');
   const [selectedOutputDeviceId, setSelectedOutputDeviceId] = useState<string>('');
+
+  // Inline Schedule Meeting & Email Drawer State (Bidirectional Console <-> Meetings link)
+  const [showScheduleDrawer, setShowScheduleDrawer] = useState(false);
+  const [schedMode, setSchedMode] = useState<'instant_room' | 'google_meet'>('instant_room');
+  const [schedTitle, setSchedTitle] = useState('');
+  const [schedCompany, setSchedCompany] = useState('');
+  const [schedMeetLink, setSchedMeetLink] = useState('');
+  const [schedContactName, setSchedContactName] = useState('');
+  const [schedEmails, setSchedEmails] = useState('');
+  const [schedDate, setSchedDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [schedTime, setSchedTime] = useState('15:00');
+  const [schedPurpose, setSchedPurpose] = useState('');
+  const [schedSubmitting, setSchedSubmitting] = useState(false);
+  const [launchingScheduledId, setLaunchingScheduledId] = useState<string | null>(null);
 
   // Instant Live Meeting Room State (Zero Google Blocks)
   const [instantRoomCode, setInstantRoomCode] = useState<string | null>(null);
   const [instantRoomPath, setInstantRoomPath] = useState<string | null>(null);
+  const [instantShareUrl, setInstantShareUrl] = useState<string | null>(null);
   const [instantAiAdmission, setInstantAiAdmission] = useState<string>('Waiting Room');
   const [instantParticipantCount, setInstantParticipantCount] = useState<number>(0);
   const [copiedRoomLink, setCopiedRoomLink] = useState<boolean>(false);
+  const [specialistAgent, setSpecialistAgent] = useState<SpecialistAgentState | null>(null);
+  const [latestEmailDispatch, setLatestEmailDispatch] = useState<EmailDispatchRecord | null>(null);
+  const autoLaunchedMeetingIdRef = useRef<string | null>(null);
 
   // Live Runtime State (Never Faked)
   const [sessionActive, setSessionActive] = useState(false);
@@ -319,6 +359,7 @@ export function LiveMeetingConsolePage() {
   const wsRef = useRef<WebSocket | null>(null);
   const inputAudioCtxRef = useRef<AudioContext | null>(null);
   const outputAudioCtxRef = useRef<AudioContext | null>(null);
+  const outputAnalyserRef = useRef<AnalyserNode | null>(null);
   const nextPlayTimeRef = useRef<number>(0);
   const activeAudioSourcesRef = useRef<AudioBufferSourceNode[]>([]);
   const micStreamRef = useRef<MediaStream | null>(null);
@@ -331,6 +372,10 @@ export function LiveMeetingConsolePage() {
   const takeoverRef = useRef<boolean>(false);
   const activeMeetingIdRef = useRef<string | null>(null);
   const companyIdRef = useRef<string>(companyId);
+  const aiStateRef = useRef<string>(aiState);
+  const sessionActiveRef = useRef<boolean>(sessionActive);
+  const speechBurstFramesRef = useRef<number>(0);
+  const lastBargeInSentAtRef = useRef<number>(0);
 
   useEffect(() => {
     mutedRef.current = muted;
@@ -347,6 +392,12 @@ export function LiveMeetingConsolePage() {
   useEffect(() => {
     companyIdRef.current = companyId;
   }, [companyId]);
+  useEffect(() => {
+    aiStateRef.current = aiState;
+  }, [aiState]);
+  useEffect(() => {
+    sessionActiveRef.current = sessionActive;
+  }, [sessionActive]);
 
   const markMilestone = useCallback((id: string) => {
     setVerifiedSteps((prev) => (prev[id] ? prev : { ...prev, [id]: true }));
@@ -433,6 +484,13 @@ export function LiveMeetingConsolePage() {
       nextPlayTimeRef.current = outputAudioCtxRef.current.currentTime;
     }
     const ctx = outputAudioCtxRef.current;
+    if (!outputAnalyserRef.current) {
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.45;
+      analyser.connect(ctx.destination);
+      outputAnalyserRef.current = analyser;
+    }
     if (ctx.state === 'suspended') {
       void ctx.resume();
     }
@@ -443,7 +501,7 @@ export function LiveMeetingConsolePage() {
     buffer.getChannelData(0).set(floats);
     const source = ctx.createBufferSource();
     source.buffer = buffer;
-    source.connect(ctx.destination);
+    source.connect(outputAnalyserRef.current);
 
     const startTime = Math.max(ctx.currentTime + 0.01, nextPlayTimeRef.current);
     source.start(startTime);
@@ -489,6 +547,20 @@ export function LiveMeetingConsolePage() {
     setAudioStatus('Stopped');
     setScreenStatus('Not Capturing');
   }, [flushPlaybackQueue]);
+
+  // If the active meeting is ended or cancelled from /dashboard/meetings or a participant tab, reflect it immediately
+  useEffect(() => {
+    if (!sessionActive || !activeMeetingId) return;
+    const matched = state.meetings.find((m) => m.id === activeMeetingId);
+    if (matched && (matched.status === 'Completed' || matched.status === 'Cancelled')) {
+      stopBrowserMedia();
+      setSessionActive(false);
+      setConnectionStatus('Ended');
+      setGeminiStatus('Ended');
+      setAiState('Idle');
+      setInstantAiAdmission('Ended');
+    }
+  }, [activeMeetingId, sessionActive, state.meetings, stopBrowserMedia]);
 
   // Cleanup everything on unmount
   useEffect(() => {
@@ -537,15 +609,38 @@ export function LiveMeetingConsolePage() {
         const { base64, rms } = float32ToBase64Pcm16(channel);
         setAudioRms(rms);
         if (pausedRef.current || takeoverRef.current) return;
+
+        const aiCurrentlySpeaking =
+          aiStateRef.current === 'Speaking' || activeAudioSourcesRef.current.length > 0;
+        if (aiCurrentlySpeaking) {
+          if (rms >= 0.02) {
+            speechBurstFramesRef.current += 1;
+          } else {
+            speechBurstFramesRef.current = 0;
+          }
+          const now = Date.now();
+          if ((rms >= 0.036 || speechBurstFramesRef.current >= 2) && now - lastBargeInSentAtRef.current > 400) {
+            lastBargeInSentAtRef.current = now;
+            speechBurstFramesRef.current = 0;
+            flushPlaybackQueue();
+            setAiState('Listening');
+            if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+              wsRef.current.send(JSON.stringify({ type: 'barge_in', speaker: 'Participant', rms }));
+            }
+          }
+        } else {
+          speechBurstFramesRef.current = 0;
+        }
+
         if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-          wsRef.current.send(JSON.stringify({ type: 'audio_in', data: base64 }));
+          wsRef.current.send(JSON.stringify({ type: 'audio_in', data: base64, rms }));
         }
       };
 
       setAudioStatus(`Live 16kHz PCM (${label}) + 24kHz Playback`);
       return true;
     },
-    [notify]
+    [flushPlaybackQueue, notify]
   );
 
   // Start real browser microphone streaming
@@ -711,6 +806,298 @@ export function LiveMeetingConsolePage() {
     }
   };
 
+  // Shared Instant Room WebSocket binder (used by both Start Meeting and Scheduled Queue Launch)
+  const attachInstantRoomSocket = useCallback(
+    (roomCode: string, createdMeetingId: string, titleText: string, chosenLang: string, shareUrl?: string) => {
+      const joinPath = `/meet/${roomCode}`;
+      const fallbackShare = window.location.origin.replace('://ais-dev-', '://ais-pre-') + joinPath;
+      setInstantRoomCode(roomCode);
+      setInstantRoomPath(joinPath);
+      setInstantShareUrl(shareUrl || fallbackShare);
+      setActiveMeetingId(createdMeetingId);
+      setActiveSessionId(roomCode);
+      setMeetingName(titleText);
+      setLanguage(chosenLang);
+      setSessionActive(true);
+      setConnectionStatus('Room Live — Waiting Room');
+      setInstantAiAdmission('Waiting Room');
+      setAiState('Waiting Admission');
+      setSpecialistAgent(null);
+      setLatestEmailDispatch(null);
+      setCurrentContext(
+        `Instant Live Room ${roomCode} (${chosenLang}) is open! Click "Join & Open Live Room" to enter right here, or share the public link with prospects.`
+      );
+      markMilestone('url_validated');
+      markMilestone('session_started');
+
+      if (wsRef.current) {
+        try {
+          wsRef.current.close();
+        } catch {
+          // ignore
+        }
+      }
+
+      const wsProto = window.location.protocol === 'https:' ? 'wss' : 'ws';
+      const ws = new WebSocket(`${wsProto}://${window.location.host}/ws/meet-room`);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        ws.send(
+          JSON.stringify({
+            type: 'join_room',
+            roomCode,
+            displayName: state.settings.fullName || 'Console Operator',
+            clientRole: 'console',
+            monitorAudio: monitorAudioLocally,
+          })
+        );
+      };
+
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data) as { event: string; payload: Record<string, unknown> };
+        if (msg.event === 'room:joined' || msg.event === 'room:state') {
+          const r = (msg.event === 'room:joined' ? msg.payload.room : msg.payload) as Record<string, unknown> | undefined;
+          if (!r) return;
+          const admission = String(r.aiAdmissionStatus || 'Waiting Room');
+          const gStatus = String(r.geminiStatus || 'Disconnected');
+          const participants = Array.isArray(r.participants) ? r.participants : [];
+          setInstantAiAdmission(admission);
+          setInstantParticipantCount(participants.length);
+          setGeminiStatus(gStatus);
+          setAiState(String(r.aiState || 'Idle'));
+          setMuted(Boolean(r.muted));
+          setPaused(Boolean(r.paused));
+          setHumanTakeover(Boolean(r.humanTakeover));
+          setBrowserStopped(Boolean(r.browserStopped));
+          if (r.language) setLanguage(String(r.language));
+          if (r.specialistAgent) setSpecialistAgent(r.specialistAgent as SpecialistAgentState);
+          if (r.currentContext) setCurrentContext(String(r.currentContext));
+          if (r.currentDemoModule) setCurrentDemoModule(String(r.currentDemoModule));
+          if (Array.isArray(r.transcripts)) setTranscripts(r.transcripts as TranscriptEntry[]);
+          if (Array.isArray(r.detectedQuestions)) setDetectedQuestions(r.detectedQuestions as typeof detectedQuestions);
+          if (Array.isArray(r.ragSources)) setRagSources(r.ragSources as RagCitation[]);
+          if (r.latestScreen) setLatestScreen(r.latestScreen as ScreenSummary);
+          if (Array.isArray(r.demoLogs)) setDemoLogs(r.demoLogs as DemoActivityEntry[]);
+          if (Array.isArray(r.approvals)) setApprovals(r.approvals as ApprovalRequestRecord[]);
+          if (admission === 'Connected') {
+            setConnectionStatus(`Connected (${participants.length} human + MetaMate AI)`);
+            markMilestone('admitted');
+          } else if (admission === 'Ended' || r.status === 'Ended') {
+            stopBrowserMedia();
+            setConnectionStatus('Ended');
+            setGeminiStatus('Ended');
+            setAiState('Idle');
+            setSessionActive(false);
+          } else {
+            setConnectionStatus(`Room Live (${participants.length} joined) — AI ${admission}`);
+          }
+          if (gStatus === 'Connected') markMilestone('gemini_connected');
+          if (Boolean(r.introDelivered)) markMilestone('intro_spoken');
+        } else if (msg.event === 'room:language_updated') {
+          const updatedLang = String(msg.payload.language || '');
+          if (updatedLang) {
+            setLanguage(updatedLang);
+            notify(`Live call language switched to ${updatedLang}.`, 'info');
+          }
+        } else if (msg.event === 'specialist:joined' || msg.event === 'specialist:activated') {
+          const spec = msg.payload as unknown as SpecialistAgentState;
+          setSpecialistAgent(spec);
+          notify(`Technical specialist entered: ${spec.agentName}`, 'info');
+        } else if (msg.event === 'human:requested') {
+          const req = msg.payload as { requestedBy?: string; topicSummary?: string };
+          notify(`Incoming call ring: ${req.requestedBy || 'Participant'} requested a human.`, 'info');
+        } else if (msg.event === 'meeting:ended') {
+          stopBrowserMedia();
+          setConnectionStatus('Ended');
+          setGeminiStatus('Ended');
+          setAiState('Idle');
+          setSessionActive(false);
+          setInstantAiAdmission('Ended');
+          setInterimProspect('');
+          setInterimAgent('');
+          notify(String(msg.payload.reason || 'Meeting finished.'), 'info');
+        } else if (msg.event === 'ai:admitted') {
+          markMilestone('admitted');
+          markMilestone('gemini_connected');
+          setGeminiStatus('Connected');
+          setInstantAiAdmission('Connected');
+          setAiState('Listening');
+          setAudioStatus('Live Room Audio Bridge Active (Participants <-> Gemini Live)');
+          notify('MetaMate AI was admitted into the Live Meeting Room and is introducing itself!', 'success');
+        } else if (msg.event === 'ai:audio_out') {
+          schedulePcm24kChunk(String(msg.payload.data || ''));
+        } else if (msg.event === 'ai:interrupted') {
+          flushPlaybackQueue();
+          setInterimAgent('');
+          setAiState('Listening');
+        } else if (msg.event === 'ai:turn_complete') {
+          setAiState('Listening');
+        } else if (msg.event === 'audio:level') {
+          setAudioRms(Number(msg.payload.rms || 0));
+          setAudioStatus(`Receiving Live Audio from ${String(msg.payload.speaker || 'Participant')} (16kHz PCM)`);
+        } else if (msg.event === 'telemetry:latency') {
+          setLatencyMs(Number(msg.payload.latencyMs || 0));
+        } else if (msg.event === 'transcript:interim') {
+          if (msg.payload.speakerRole === 'prospect') setInterimProspect(String(msg.payload.text || ''));
+          else setInterimAgent(String(msg.payload.text || ''));
+        } else if (msg.event === 'transcript:turn') {
+          const turn = msg.payload as unknown as TranscriptEntry;
+          setTranscripts((prev) => (prev.some((t) => t.id === turn.id) ? prev : [...prev, turn]));
+          if (turn.speakerRole === 'prospect') {
+            setInterimProspect('');
+            markMilestone('audio_in_verified');
+          } else if (turn.speakerRole === 'agent') {
+            setInterimAgent('');
+            markMilestone('audio_out_verified');
+            if (/MetaMate/i.test(turn.text) && /AI/i.test(turn.text)) {
+              markMilestone('intro_spoken');
+            }
+          }
+        } else if (msg.event === 'question:detected') {
+          const q = msg.payload as { id: string; speaker: string; text: string; createdAt: string };
+          setDetectedQuestions((prev) => (prev.some((item) => item.id === q.id) ? prev : [q, ...prev]));
+        } else if (msg.event === 'rag:cited') {
+          const sources = (msg.payload.sources || []) as RagCitation[];
+          setRagSources(sources);
+          setCurrentContext(`Retrieved ${sources.length} verified product knowledge sources for "${String(msg.payload.query || '')}".`);
+          markMilestone('rag_used');
+        } else if (msg.event === 'screen:analyzed') {
+          const analysis = msg.payload.analysis as ScreenSummary | undefined;
+          if (analysis) {
+            setLatestScreen(analysis);
+            setLastFrameDelta(Number(msg.payload.changePercent || analysis.changePercent || 0));
+            setScreenStatus(`Analyzed shared screen: ${analysis.activeApplication}`);
+            markMilestone('screen_analyzed');
+          }
+        } else if (msg.event === 'demo:activity') {
+          const act = msg.payload as unknown as DemoActivityEntry;
+          setDemoLogs((prev) => [act, ...prev]);
+          setCurrentDemoModule(String(act.targetLabel || 'Active Demo'));
+          markMilestone('demo_executed');
+        } else if (msg.event === 'demo:stage_update') {
+          const stage = msg.payload as unknown as typeof consoleDemoStage;
+          setConsoleDemoStage(stage && stage.active ? stage : null);
+          if (stage?.active) markMilestone('demo_executed');
+        } else if (msg.event === 'room:domain_crawling') {
+          setConsoleCrawlingDomain((msg.payload.websiteUrl as string | null) || null);
+        } else if (msg.event === 'room:domain_learned') {
+          setConsoleCrawlingDomain(null);
+          markMilestone('rag_used');
+        } else if (msg.event === 'demo:blocked') {
+          notify(String(msg.payload.reason || 'Demo step blocked by safety guardrail.'), 'info');
+        } else if (msg.event === 'approval:created') {
+          const apr = msg.payload as unknown as ApprovalRequestRecord;
+          setApprovals((prev) => [apr, ...prev]);
+          notify(`Human Approval Required: ${apr.category}`, 'info');
+        } else if (msg.event === 'control:updated') {
+          setMuted(Boolean(msg.payload.muted));
+          setPaused(Boolean(msg.payload.paused));
+          setHumanTakeover(Boolean(msg.payload.humanTakeover));
+          setBrowserStopped(Boolean(msg.payload.browserStopped));
+          if (typeof msg.payload.monitorAudioLocally === 'boolean') {
+            setMonitorAudioLocally(msg.payload.monitorAudioLocally);
+          }
+        } else if (msg.event === 'report:generating') {
+          setIsGeneratingReport(true);
+        } else if (msg.event === 'report:ready') {
+          setIsGeneratingReport(false);
+          setFinalReport((msg.payload.report as GeneratedMeetingReport) || null);
+          markMilestone('report_generated');
+          notify('Post-meeting AI report generated and persisted to SQLite.', 'success');
+        } else if (msg.event === 'report:emailed') {
+          const dispatch = msg.payload.emailDispatch as EmailDispatchRecord | undefined;
+          if (dispatch) {
+            setLatestEmailDispatch(dispatch);
+            notify(
+              dispatch.deliveryStatus === 'Sent'
+                ? `Report emailed automatically to ${dispatch.recipients.join(', ')}.`
+                : `Report saved to workspace email outbox (${dispatch.recipients.join(', ')}).`,
+              'success'
+            );
+          }
+        } else if (msg.event === 'report:error') {
+          setIsGeneratingReport(false);
+          setLastError(String(msg.payload.error || 'Report generation failed.'));
+        } else if (msg.event === 'session:error') {
+          const errMsg = String(msg.payload.error || 'Live room error.');
+          setLastError(errMsg);
+          notify(errMsg, 'error');
+        }
+      };
+
+      ws.onclose = () => {
+        setGeminiStatus((cur) => (cur === 'Ended' ? 'Ended' : 'Disconnected'));
+      };
+    },
+    [flushPlaybackQueue, markMilestone, monitorAudioLocally, notify, schedulePcm24kChunk, state.settings.fullName, stopBrowserMedia]
+  );
+
+  // Launch any scheduled meeting from /dashboard/meetings directly into the Live Meeting Console
+  const handleLaunchScheduledMeeting = useCallback(
+    async (meetingId: string) => {
+      if (sessionActive) {
+        notify('End the active live call before launching another scheduled meeting.', 'info');
+        return;
+      }
+      setLaunchingScheduledId(meetingId);
+      setLastError(null);
+      try {
+        const res = await phase2Api.launchScheduledInConsole({
+          meetingId,
+          agentRole,
+          language,
+          voiceName,
+          companyId,
+        });
+        setFinalReport(null);
+        setTranscripts([]);
+        setDetectedQuestions([]);
+        setRagSources([]);
+        setLatestScreen(null);
+        setDemoLogs([]);
+        setApprovals([]);
+        if (res.mode === 'instant_room' && res.roomCode) {
+          setEngine('instant_room');
+          attachInstantRoomSocket(
+            res.roomCode,
+            res.meeting.id,
+            res.meeting.title,
+            res.language || language,
+            (res as { shareUrl?: string; room?: { shareUrl?: string } }).shareUrl ||
+              (res as { room?: { shareUrl?: string } }).room?.shareUrl
+          );
+          notify(`Launched scheduled Instant Room (${res.roomCode}) in Live Console.`, 'success');
+        } else {
+          setEngine('browser_bridge');
+          setMeetUrl(res.normalizedUrl || res.meeting.meetLink);
+          setMeetingName(res.meeting.title);
+          setLanguage(res.language || language);
+          setActiveMeetingId(res.meeting.id);
+          setConnectionStatus('Scheduled Google Meet Loaded — Click Start Meeting');
+          notify(`Loaded scheduled Google Meet "${res.meeting.title}" into Live Console.`, 'success');
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to launch scheduled meeting.';
+        setLastError(msg);
+        notify(msg, 'error');
+      } finally {
+        setLaunchingScheduledId(null);
+      }
+    },
+    [agentRole, attachInstantRoomSocket, companyId, language, notify, sessionActive, voiceName]
+  );
+
+  // Auto-load ?meetingId=... when navigated from MeetingsPage ("Console" button)
+  useEffect(() => {
+    const paramId = searchParams.get('meetingId');
+    if (!paramId || autoLaunchedMeetingIdRef.current === paramId) return;
+    if (sessionActive) return;
+    autoLaunchedMeetingIdRef.current = paramId;
+    setSearchParams({}, { replace: true });
+    void handleLaunchScheduledMeeting(paramId);
+  }, [handleLaunchScheduledMeeting, searchParams, sessionActive, setSearchParams]);
+
   // -------------------------------------------------------------------------
   // Start Real Live Meeting Session (Instant Room, Local Chrome CDP, Bridge, or Cloud Playwright)
   // -------------------------------------------------------------------------
@@ -742,6 +1129,8 @@ export function LiveMeetingConsolePage() {
     setInstantAiAdmission('Waiting Room');
     setInstantParticipantCount(0);
     setCopiedRoomLink(false);
+    setSpecialistAgent(null);
+    setLatestEmailDispatch(null);
     setVerifiedSteps({ url_validated: true });
     setMuted(false);
     setPaused(false);
@@ -763,6 +1152,11 @@ export function LiveMeetingConsolePage() {
         setAudioStatus('Awaiting participant room join');
         setScreenStatus('Ready for live screen sharing');
 
+        const parsedInvites = inviteEmails
+          .split(/[,;\s]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+
         const res = await fetch('/api/meet-rooms', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -771,6 +1165,10 @@ export function LiveMeetingConsolePage() {
             companyId,
             agentRole,
             voiceName,
+            language,
+            attendees: parsedInvites,
+            contactEmail: parsedInvites[0] || undefined,
+            sendInvites: parsedInvites.length > 0,
           }),
         });
         const data = await res.json();
@@ -778,175 +1176,26 @@ export function LiveMeetingConsolePage() {
           throw new Error(data.error || 'Failed to create Instant MetaMate Live Room.');
         }
 
+        if (data.emailDispatch) {
+          setLatestEmailDispatch(data.emailDispatch as EmailDispatchRecord);
+        }
+
         const roomCode = String(data.roomCode);
-        const joinPath = String(data.joinPath || `/meet/${roomCode}`);
         const createdMeetingId = String(data.meetingId);
-        setInstantRoomCode(roomCode);
-        setInstantRoomPath(joinPath);
-        setActiveMeetingId(createdMeetingId);
-        setActiveSessionId(roomCode);
-        setSessionActive(true);
-        setConnectionStatus('Room Live — Waiting Room');
-        setInstantAiAdmission('Waiting Room');
-        setAiState('Waiting Admission');
-        setCurrentContext(
-          `Instant Live Room ${roomCode} is open! Click "Open Live Meeting Room" to join with your mic & screen, then click "Admit MetaMate" to let MetaMate AI enter and speak live.`
+        attachInstantRoomSocket(
+          roomCode,
+          createdMeetingId,
+          meetingName.trim() || 'Live Product Demonstration',
+          language,
+          data.shareUrl || data.room?.shareUrl
         );
-        markMilestone('session_started');
 
-        const wsProto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-        const ws = new WebSocket(`${wsProto}://${window.location.host}/ws/meet-room`);
-        wsRef.current = ws;
-
-        ws.onopen = () => {
-          ws.send(
-            JSON.stringify({
-              type: 'join_room',
-              roomCode,
-              displayName: state.settings.fullName || 'Console Operator',
-              clientRole: 'console',
-              monitorAudio: monitorAudioLocally,
-            })
-          );
-        };
-
-        ws.onmessage = (ev) => {
-          const msg = JSON.parse(ev.data) as { event: string; payload: Record<string, unknown> };
-          if (msg.event === 'room:joined' || msg.event === 'room:state') {
-            const r = (msg.event === 'room:joined' ? msg.payload.room : msg.payload) as Record<string, unknown> | undefined;
-            if (!r) return;
-            const admission = String(r.aiAdmissionStatus || 'Waiting Room');
-            const gStatus = String(r.geminiStatus || 'Disconnected');
-            const participants = Array.isArray(r.participants) ? r.participants : [];
-            setInstantAiAdmission(admission);
-            setInstantParticipantCount(participants.length);
-            setGeminiStatus(gStatus);
-            setAiState(String(r.aiState || 'Idle'));
-            setMuted(Boolean(r.muted));
-            setPaused(Boolean(r.paused));
-            setHumanTakeover(Boolean(r.humanTakeover));
-            setBrowserStopped(Boolean(r.browserStopped));
-            if (r.currentContext) setCurrentContext(String(r.currentContext));
-            if (r.currentDemoModule) setCurrentDemoModule(String(r.currentDemoModule));
-            if (Array.isArray(r.transcripts)) setTranscripts(r.transcripts as TranscriptEntry[]);
-            if (Array.isArray(r.detectedQuestions)) setDetectedQuestions(r.detectedQuestions as typeof detectedQuestions);
-            if (Array.isArray(r.ragSources)) setRagSources(r.ragSources as RagCitation[]);
-            if (r.latestScreen) setLatestScreen(r.latestScreen as ScreenSummary);
-            if (Array.isArray(r.demoLogs)) setDemoLogs(r.demoLogs as DemoActivityEntry[]);
-            if (Array.isArray(r.approvals)) setApprovals(r.approvals as ApprovalRequestRecord[]);
-            if (admission === 'Connected') {
-              setConnectionStatus(`Connected (${participants.length} human + MetaMate AI)`);
-              markMilestone('admitted');
-            } else if (admission === 'Ended' || r.status === 'Ended') {
-              setConnectionStatus('Ended');
-              setSessionActive(false);
-            } else {
-              setConnectionStatus(`Room Live (${participants.length} joined) — AI ${admission}`);
-            }
-            if (gStatus === 'Connected') markMilestone('gemini_connected');
-            if (Boolean(r.introDelivered)) markMilestone('intro_spoken');
-          } else if (msg.event === 'ai:admitted') {
-            markMilestone('admitted');
-            markMilestone('gemini_connected');
-            setGeminiStatus('Connected');
-            setInstantAiAdmission('Connected');
-            setAiState('Listening');
-            setAudioStatus('Live Room Audio Bridge Active (Participants <-> Gemini Live)');
-            notify('MetaMate AI was admitted into the Live Meeting Room and is introducing itself!', 'success');
-          } else if (msg.event === 'ai:audio_out') {
-            schedulePcm24kChunk(String(msg.payload.data || ''));
-          } else if (msg.event === 'ai:interrupted') {
-            flushPlaybackQueue();
-            setAiState('Listening');
-          } else if (msg.event === 'ai:turn_complete') {
-            setAiState('Listening');
-          } else if (msg.event === 'audio:level') {
-            setAudioRms(Number(msg.payload.rms || 0));
-            setAudioStatus(`Receiving Live Audio from ${String(msg.payload.speaker || 'Participant')} (16kHz PCM)`);
-          } else if (msg.event === 'telemetry:latency') {
-            setLatencyMs(Number(msg.payload.latencyMs || 0));
-          } else if (msg.event === 'transcript:interim') {
-            if (msg.payload.speakerRole === 'prospect') setInterimProspect(String(msg.payload.text || ''));
-            else setInterimAgent(String(msg.payload.text || ''));
-          } else if (msg.event === 'transcript:turn') {
-            const turn = msg.payload as unknown as TranscriptEntry;
-            setTranscripts((prev) => (prev.some((t) => t.id === turn.id) ? prev : [...prev, turn]));
-            if (turn.speakerRole === 'prospect') {
-              setInterimProspect('');
-              markMilestone('audio_in_verified');
-            } else if (turn.speakerRole === 'agent') {
-              setInterimAgent('');
-              markMilestone('audio_out_verified');
-              if (/MetaMate/i.test(turn.text) && /AI/i.test(turn.text)) {
-                markMilestone('intro_spoken');
-              }
-            }
-          } else if (msg.event === 'question:detected') {
-            const q = msg.payload as { id: string; speaker: string; text: string; createdAt: string };
-            setDetectedQuestions((prev) => (prev.some((item) => item.id === q.id) ? prev : [q, ...prev]));
-          } else if (msg.event === 'rag:cited') {
-            const sources = (msg.payload.sources || []) as RagCitation[];
-            setRagSources(sources);
-            setCurrentContext(`Retrieved ${sources.length} verified product knowledge sources for "${String(msg.payload.query || '')}".`);
-            markMilestone('rag_used');
-          } else if (msg.event === 'screen:analyzed') {
-            const analysis = msg.payload.analysis as ScreenSummary | undefined;
-            if (analysis) {
-              setLatestScreen(analysis);
-              setLastFrameDelta(Number(msg.payload.changePercent || analysis.changePercent || 0));
-              setScreenStatus(`Analyzed shared screen: ${analysis.activeApplication}`);
-              markMilestone('screen_analyzed');
-            }
-          } else if (msg.event === 'demo:activity') {
-            const act = msg.payload as unknown as DemoActivityEntry;
-            setDemoLogs((prev) => [act, ...prev]);
-            setCurrentDemoModule(String(act.targetLabel || 'Active Demo'));
-            markMilestone('demo_executed');
-          } else if (msg.event === 'demo:stage_update') {
-            const stage = msg.payload as unknown as typeof consoleDemoStage;
-            setConsoleDemoStage(stage && stage.active ? stage : null);
-            if (stage?.active) markMilestone('demo_executed');
-          } else if (msg.event === 'room:domain_crawling') {
-            setConsoleCrawlingDomain((msg.payload.websiteUrl as string | null) || null);
-          } else if (msg.event === 'room:domain_learned') {
-            setConsoleCrawlingDomain(null);
-            markMilestone('rag_used');
-          } else if (msg.event === 'demo:blocked') {
-            notify(String(msg.payload.reason || 'Demo step blocked by safety guardrail.'), 'info');
-          } else if (msg.event === 'approval:created') {
-            const apr = msg.payload as unknown as ApprovalRequestRecord;
-            setApprovals((prev) => [apr, ...prev]);
-            notify(`Human Approval Required: ${apr.category}`, 'info');
-          } else if (msg.event === 'control:updated') {
-            setMuted(Boolean(msg.payload.muted));
-            setPaused(Boolean(msg.payload.paused));
-            setHumanTakeover(Boolean(msg.payload.humanTakeover));
-            setBrowserStopped(Boolean(msg.payload.browserStopped));
-            if (typeof msg.payload.monitorAudioLocally === 'boolean') {
-              setMonitorAudioLocally(msg.payload.monitorAudioLocally);
-            }
-          } else if (msg.event === 'report:generating') {
-            setIsGeneratingReport(true);
-          } else if (msg.event === 'report:ready') {
-            setIsGeneratingReport(false);
-            setFinalReport((msg.payload.report as GeneratedMeetingReport) || null);
-            markMilestone('report_generated');
-            notify('Post-meeting AI report generated and persisted to SQLite.', 'success');
-          } else if (msg.event === 'report:error') {
-            setIsGeneratingReport(false);
-            setLastError(String(msg.payload.error || 'Report generation failed.'));
-          } else if (msg.event === 'session:error') {
-            const errMsg = String(msg.payload.error || 'Live room error.');
-            setLastError(errMsg);
-            notify(errMsg, 'error');
-          }
-        };
-
-        ws.onclose = () => {
-          setGeminiStatus((cur) => (cur === 'Ended' ? 'Ended' : 'Disconnected'));
-        };
-
-        notify(`Instant Live Room ${roomCode} created! Open the room link and click Admit MetaMate.`, 'success');
+        notify(
+          parsedInvites.length > 0
+            ? `Instant Live Room ${roomCode} created & invite email sent to ${parsedInvites.join(', ')}.`
+            : `Instant Live Room ${roomCode} created! Open the room link and click Admit MetaMate.`,
+          'success'
+        );
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Unable to create Instant MetaMate Live Room.';
         setLastError(message);
@@ -1142,6 +1391,7 @@ export function LiveMeetingConsolePage() {
             companyId,
             role: agentRole,
             voiceName,
+            language,
             joinGoogleMeet: useServerPlaywright,
             meetUrl: data.normalizedUrl,
             monitorAudioLocally,
@@ -1180,6 +1430,15 @@ export function LiveMeetingConsolePage() {
           } else if (status === 'Google Sign-In Required' || status === 'Host Access Gate' || status === 'Pre-Join Gate Encountered') {
             notify(status, 'info');
           }
+        } else if (msg.event === 'meeting:ended') {
+          stopBrowserMedia();
+          setConnectionStatus('Ended');
+          setGeminiStatus('Ended');
+          setAiState('Idle');
+          setSessionActive(false);
+          setInterimProspect('');
+          setInterimAgent('');
+          notify(String(msg.payload.reason || 'Meeting finished.'), 'info');
         } else if (msg.event === 'meet:admitted') {
           markMilestone('admitted');
           setAiState('Listening');
@@ -1207,6 +1466,7 @@ export function LiveMeetingConsolePage() {
           schedulePcm24kChunk(String(msg.payload.data || ''));
         } else if (msg.event === 'audio:interrupted') {
           flushPlaybackQueue();
+          setInterimAgent('');
           setAiState('Listening');
         } else if (msg.event === 'agent:turn_complete') {
           setAiState('Listening');
@@ -1274,6 +1534,12 @@ export function LiveMeetingConsolePage() {
           if (typeof msg.payload.monitorAudioLocally === 'boolean') {
             setMonitorAudioLocally(msg.payload.monitorAudioLocally);
           }
+        } else if (msg.event === 'session:language_updated') {
+          const updatedLang = String(msg.payload.language || '');
+          if (updatedLang) {
+            setLanguage(updatedLang);
+            notify(`Live call language switched to ${updatedLang}.`, 'info');
+          }
         } else if (msg.event === 'report:generating') {
           setIsGeneratingReport(true);
         } else if (msg.event === 'report:ready') {
@@ -1281,6 +1547,17 @@ export function LiveMeetingConsolePage() {
           setFinalReport((msg.payload.report as GeneratedMeetingReport) || null);
           markMilestone('report_generated');
           notify('Post-meeting AI report generated and persisted to SQLite.', 'success');
+        } else if (msg.event === 'report:emailed') {
+          const dispatch = msg.payload.emailDispatch as EmailDispatchRecord | undefined;
+          if (dispatch) {
+            setLatestEmailDispatch(dispatch);
+            notify(
+              dispatch.deliveryStatus === 'Sent'
+                ? `Report emailed automatically to ${dispatch.recipients.join(', ')}.`
+                : `Report saved to workspace email outbox (${dispatch.recipients.join(', ')}).`,
+              'success'
+            );
+          }
         } else if (msg.event === 'report:error') {
           setIsGeneratingReport(false);
           setLastError(String(msg.payload.error || 'Report generation failed.'));
@@ -1344,8 +1621,10 @@ export function LiveMeetingConsolePage() {
         wsRef.current.send(JSON.stringify({ type: 'send_intro' }));
         markMilestone('intro_spoken');
       } else if (action === 'text_turn') {
+        flushPlaybackQueue();
         wsRef.current.send(JSON.stringify({ type: 'text_turn', text: payload.text, speaker: 'Meeting Host' }));
       } else if (action === 'trigger_demo') {
+        flushPlaybackQueue();
         wsRef.current.send(
           JSON.stringify({
             type: 'text_turn',
@@ -1357,8 +1636,15 @@ export function LiveMeetingConsolePage() {
         stopBrowserMedia();
         setIsGeneratingReport(true);
         setConnectionStatus('Ended');
+        setGeminiStatus('Ended');
+        setAiState('Idle');
         setSessionActive(false);
-        wsRef.current.send(JSON.stringify({ type: 'end_meeting' }));
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'end_meeting',
+            endedBy: state.settings.fullName || 'Live Console Operator',
+          })
+        );
       } else if (action === 'set_monitor_audio') {
         wsRef.current.send(JSON.stringify({ type: 'control', action, enabled: Boolean(payload.enabled) }));
       } else {
@@ -1538,6 +1824,65 @@ export function LiveMeetingConsolePage() {
   const voiceOptions = localDiag?.availableVoices || cloudDiag?.availableVoices || DEFAULT_VOICES;
   const completedMilestones = E2E_MILESTONES.filter((m) => verifiedSteps[m.id]).length;
   const isUrlValid = MEET_URL_REGEX.test(meetUrl.trim());
+  const scheduledMeetingsQueue = state.meetings.filter(
+    (m) => m.status === 'Scheduled' || m.status === 'In Progress'
+  );
+  const activeRingingRequests = humanJoinRequests.filter((r) => r.status === 'Ringing');
+
+  const handleLanguageChange = (nextLang: string) => {
+    setLanguage(nextLang);
+    if (sessionActive && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'set_language', language: nextLang }));
+    }
+  };
+
+  const handleScheduleFromConsole = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!schedTitle.trim() || !schedCompany.trim()) {
+      notify('Enter both a meeting name and prospect company.', 'error');
+      return;
+    }
+    if (schedMode === 'google_meet' && !MEET_URL_REGEX.test(schedMeetLink.trim())) {
+      notify('Enter a valid https://meet.google.com/xxx-xxxx-xxx link.', 'error');
+      return;
+    }
+    const parsedAttendees = schedEmails
+      .split(/[,;\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    setSchedSubmitting(true);
+    try {
+      await scheduleManualMeeting({
+        title: schedTitle.trim(),
+        company: schedCompany.trim(),
+        contactName: schedContactName.trim(),
+        contactEmail: parsedAttendees[0] || '',
+        attendees: parsedAttendees,
+        meetLink: schedMode === 'google_meet' ? schedMeetLink.trim() : '',
+        meetingMode: schedMode,
+        dateTime: `${schedDate}T${schedTime}`,
+        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+        durationMinutes: 30,
+        purpose: schedPurpose.trim() || 'Live AI product walkthrough and technical Q&A',
+        agentRole,
+        language,
+        focusModule: state.productKnowledge.modules[0]?.name || 'Automated Revenue Routing',
+        sendInviteEmail: true,
+      });
+      setShowScheduleDrawer(false);
+      setSchedTitle('');
+      setSchedCompany('');
+      setSchedMeetLink('');
+      setSchedContactName('');
+      setSchedEmails('');
+      setSchedPurpose('');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Unable to schedule meeting.', 'error');
+    } finally {
+      setSchedSubmitting(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -1550,12 +1895,27 @@ export function LiveMeetingConsolePage() {
             </p>
             <h2 className="text-2xl font-bold text-[#0A0A0A] mt-1 tracking-tight">Live Meeting Console</h2>
             <p className="text-sm text-neutral-600 mt-1 max-w-3xl">
-              Connect MetaMate to an actual Google Meet session with real bidirectional audio streaming, live shared-screen
-              understanding, RAG-grounded answers, authorized software demonstrations, and automated post-meeting reports.
+              Launch Instant Live Rooms or scheduled meetings, switch spoken languages live mid-call, answer human &amp;
+              technical escalations, and send automated scheduling &amp; report emails.
             </p>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowScheduleDrawer((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#0A0A0A] hover:bg-neutral-800 text-white rounded-lg transition-colors whitespace-nowrap"
+            >
+              <Calendar className="w-3.5 h-3.5 text-[#FF6B1A]" />
+              <span>{showScheduleDrawer ? 'Close Scheduler' : 'Schedule & Send Invites'}</span>
+            </button>
+            <Link
+              to="/dashboard/meetings"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border border-neutral-300 bg-white hover:bg-neutral-50 text-[#0A0A0A] rounded-lg transition-colors whitespace-nowrap"
+            >
+              <span>All Meetings</span>
+              <ExternalLink className="w-3 h-3" />
+            </Link>
             <button
               type="button"
               onClick={() => void runDiagnostics()}
@@ -1567,6 +1927,222 @@ export function LiveMeetingConsolePage() {
             </button>
           </div>
         </div>
+
+        {/* Inline Meeting Scheduler & Auto-Email Drawer */}
+        {showScheduleDrawer && (
+          <form
+            onSubmit={handleScheduleFromConsole}
+            className="p-5 bg-[#FAFAFA] border border-neutral-200 rounded-xl space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Mail className="w-4 h-4 text-[#FF6B1A]" />
+                <h3 className="text-sm font-bold text-[#0A0A0A]">
+                  Schedule Meeting Directly from Live Console &amp; Email Attendees
+                </h3>
+              </div>
+              <div className="inline-flex items-center p-0.5 bg-white border border-neutral-200 rounded-lg text-[11px] font-semibold">
+                <button
+                  type="button"
+                  onClick={() => setSchedMode('instant_room')}
+                  className={`px-2.5 py-1 rounded-md ${
+                    schedMode === 'instant_room' ? 'bg-[#0A0A0A] text-white' : 'text-neutral-600'
+                  }`}
+                >
+                  Instant Room
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSchedMode('google_meet')}
+                  className={`px-2.5 py-1 rounded-md ${
+                    schedMode === 'google_meet' ? 'bg-[#0A0A0A] text-white' : 'text-neutral-600'
+                  }`}
+                >
+                  Google Meet
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <input
+                type="text"
+                value={schedTitle}
+                onChange={(e) => setSchedTitle(e.target.value)}
+                placeholder="Meeting Name *"
+                className="px-3 py-2 text-xs bg-white border border-neutral-300 rounded-lg text-[#0A0A0A]"
+              />
+              <input
+                type="text"
+                value={schedCompany}
+                onChange={(e) => setSchedCompany(e.target.value)}
+                placeholder="Prospect / Company Name *"
+                className="px-3 py-2 text-xs bg-white border border-neutral-300 rounded-lg text-[#0A0A0A]"
+              />
+              <input
+                type="text"
+                value={schedContactName}
+                onChange={(e) => setSchedContactName(e.target.value)}
+                placeholder="Contact Name (Optional)"
+                className="px-3 py-2 text-xs bg-white border border-neutral-300 rounded-lg text-[#0A0A0A]"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+              <input
+                type="text"
+                value={schedEmails}
+                onChange={(e) => setSchedEmails(e.target.value)}
+                placeholder="Attendee emails (comma-separated)"
+                className="md:col-span-2 px-3 py-2 text-xs bg-white border border-neutral-300 rounded-lg text-[#0A0A0A]"
+              />
+              <input
+                type="date"
+                value={schedDate}
+                onChange={(e) => setSchedDate(e.target.value)}
+                className="px-3 py-2 text-xs font-mono bg-white border border-neutral-300 rounded-lg text-[#0A0A0A]"
+              />
+              <input
+                type="time"
+                value={schedTime}
+                onChange={(e) => setSchedTime(e.target.value)}
+                className="px-3 py-2 text-xs font-mono bg-white border border-neutral-300 rounded-lg text-[#0A0A0A]"
+              />
+            </div>
+
+            {schedMode === 'google_meet' && (
+              <input
+                type="url"
+                value={schedMeetLink}
+                onChange={(e) => setSchedMeetLink(e.target.value)}
+                placeholder="https://meet.google.com/abc-defg-hij"
+                className="w-full px-3 py-2 text-xs font-mono bg-white border border-neutral-300 rounded-lg text-[#0A0A0A]"
+              />
+            )}
+
+            <div className="flex flex-wrap items-center gap-3">
+              <input
+                type="text"
+                value={schedPurpose}
+                onChange={(e) => setSchedPurpose(e.target.value)}
+                placeholder="Agenda / Meeting Purpose"
+                className="flex-1 min-w-[220px] px-3 py-2 text-xs bg-white border border-neutral-300 rounded-lg text-[#0A0A0A]"
+              />
+              <button
+                type="submit"
+                disabled={schedSubmitting}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#FF6B1A] hover:bg-[#E55A0F] rounded-lg disabled:opacity-50"
+              >
+                {schedSubmitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                <span>Create Meeting &amp; Email Invites</span>
+              </button>
+            </div>
+          </form>
+        )}
+
+        {/* Scheduled Meetings Queue (Synced with /dashboard/meetings) */}
+        {scheduledMeetingsQueue.length > 0 && (
+          <div className="p-3.5 bg-[#FAFAFA] border border-neutral-200 rounded-xl space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[11px] font-mono uppercase tracking-wider font-semibold text-neutral-600">
+                Scheduled Meetings Queue ({scheduledMeetingsQueue.length})
+              </p>
+              <span className="text-[11px] text-neutral-500">
+                Launch any scheduled meeting straight into this console
+              </span>
+            </div>
+            <div className="flex items-center gap-2.5 overflow-x-auto pb-1">
+              {scheduledMeetingsQueue.slice(0, 6).map((mtg) => (
+                <div
+                  key={mtg.id}
+                  className={`min-w-[240px] max-w-[290px] p-3 rounded-lg border bg-white flex items-center justify-between gap-2.5 shrink-0 ${
+                    activeMeetingId === mtg.id ? 'border-[#FF6B1A]' : 'border-neutral-200'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-[#0A0A0A] truncate">{mtg.title}</p>
+                    <p className="text-[11px] text-neutral-500 truncate">
+                      {mtg.company} · {mtg.language || 'English (US)'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={sessionActive || launchingScheduledId === mtg.id}
+                    onClick={() => void handleLaunchScheduledMeeting(mtg.id)}
+                    className="px-2.5 py-1.5 text-[11px] font-semibold bg-[#0A0A0A] hover:bg-neutral-800 text-white rounded-md whitespace-nowrap disabled:opacity-45 shrink-0"
+                  >
+                    {launchingScheduledId === mtg.id ? 'Launching...' : 'Launch'}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Active Incoming Human Call Alert + Technical Specialist AI Indicator */}
+        {(activeRingingRequests.length > 0 || specialistAgent?.active) && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            {activeRingingRequests.map((req) => (
+              <div
+                key={req.id}
+                className="p-4 bg-[#FFF4ED] border-2 border-[#FF6B1A] rounded-xl flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <PhoneIncoming className="w-5 h-5 text-[#FF6B1A] shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-[#0A0A0A]">
+                      Ringing Panel Center · {req.requestedBy} requested a human
+                    </p>
+                    <p className="text-xs text-neutral-700 truncate">{req.topicSummary}</p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <Link
+                    to={`/meet/${encodeURIComponent(req.roomCode)}?role=human_agent&name=${encodeURIComponent(
+                      state.settings.fullName || 'Solutions Engineer'
+                    )}`}
+                    onClick={() =>
+                      void resolveHumanJoinRequest(
+                        req.id,
+                        'Accepted',
+                        state.settings.fullName || 'Solutions Engineer'
+                      )
+                    }
+                    className="px-3 py-1.5 text-xs font-semibold bg-[#FF6B1A] hover:bg-[#E55A0F] text-white rounded-lg"
+                  >
+                    Accept &amp; Join Call
+                  </Link>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void resolveHumanJoinRequest(
+                        req.id,
+                        'Declined',
+                        state.settings.fullName || 'Console Operator'
+                      )
+                    }
+                    className="px-2.5 py-1.5 text-xs font-semibold border border-neutral-300 bg-white text-[#0A0A0A] rounded-lg"
+                  >
+                    Decline
+                  </button>
+                </div>
+              </div>
+            ))}
+
+            {specialistAgent?.active && (
+              <div className="p-4 bg-[#FAFAFA] border border-[#0A0A0A] rounded-xl flex items-center gap-3">
+                <Cpu className="w-5 h-5 text-[#FF6B1A] shrink-0" />
+                <div>
+                  <p className="text-xs font-bold text-[#0A0A0A]">
+                    {specialistAgent.agentName} Entered Call
+                  </p>
+                  <p className="text-xs text-neutral-600">
+                    Handling technical topic: {specialistAgent.triggeredTopic || specialistAgent.specialty}
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Real Pre-Flight Execution Engine Selector (Honest Capability Reporting — Never Faked) */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
@@ -1699,9 +2275,10 @@ export function LiveMeetingConsolePage() {
                   </label>
                   <div className="w-full px-3 py-2 text-xs font-mono bg-[#FAFAFA] border border-neutral-300 rounded-lg text-[#0A0A0A] flex items-center justify-between gap-2">
                     <span className="truncate">
-                      {instantRoomPath
-                        ? `${window.location.origin}${instantRoomPath}`
-                        : `${window.location.origin}/meet/mm-xxxx-xxxx (generated on Start)`}
+                      {instantShareUrl ||
+                        (instantRoomPath
+                          ? `${window.location.origin.replace('://ais-dev-', '://ais-pre-')}${instantRoomPath}`
+                          : `${window.location.origin.replace('://ais-dev-', '://ais-pre-')}/meet/mm-xxxx-xxxx (generated on Start)`)}
                     </span>
                     <Video className="w-3.5 h-3.5 text-[#FF6B1A] shrink-0" />
                   </div>
@@ -1801,6 +2378,42 @@ export function LiveMeetingConsolePage() {
                 ))}
               </select>
             </div>
+
+            <div>
+              <label className="block text-[11px] font-mono uppercase text-neutral-500 mb-1">
+                <span className="inline-flex items-center gap-1">
+                  <Globe className="w-3 h-3 text-[#FF6B1A]" />
+                  <span>Spoken Language {sessionActive ? '(Live Switch)' : ''}</span>
+                </span>
+              </label>
+              <select
+                value={language}
+                onChange={(e) => handleLanguageChange(e.target.value)}
+                className="w-full px-3 py-2 text-sm bg-[#FAFAFA] border border-neutral-300 rounded-lg text-[#0A0A0A]"
+              >
+                {SPEECH_LANGUAGES.map((lang) => (
+                  <option key={lang} value={lang}>
+                    {lang}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {engine === 'instant_room' && (
+              <div className="md:col-span-2">
+                <label className="block text-[11px] font-mono uppercase text-neutral-500 mb-1">
+                  Invite Participant Emails (Optional · Auto-Sent with Room Link)
+                </label>
+                <input
+                  type="text"
+                  value={inviteEmails}
+                  onChange={(e) => setInviteEmails(e.target.value)}
+                  disabled={sessionActive}
+                  placeholder="client@company.com, lead@partner.io"
+                  className="w-full px-3 py-2 text-sm bg-[#FAFAFA] border border-neutral-300 rounded-lg text-[#0A0A0A] disabled:opacity-60"
+                />
+              </div>
+            )}
 
             {engine === 'local_playwright' && (
               <>
@@ -2121,21 +2734,31 @@ export function LiveMeetingConsolePage() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <a
-                href={instantRoomPath}
-                target="_blank"
-                rel="noreferrer"
+              <Link
+                to={instantRoomPath}
                 className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-[#FF6B1A] hover:bg-[#E55A0F] rounded-lg transition-colors whitespace-nowrap"
               >
                 <Video className="w-4 h-4" />
-                <span>Open Live Meeting Room</span>
+                <span>Join &amp; Open Live Room</span>
+              </Link>
+
+              <a
+                href={instantShareUrl || instantRoomPath}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold text-[#0A0A0A] bg-white border border-neutral-300 hover:border-[#0A0A0A] rounded-lg transition-colors whitespace-nowrap"
+                title="Open shareable external guest URL in a new tab"
+              >
+                <span>Open Share Link</span>
                 <ExternalLink className="w-3.5 h-3.5" />
               </a>
 
               <button
                 type="button"
                 onClick={() => {
-                  const fullUrl = `${window.location.origin}${instantRoomPath}`;
+                  const fullUrl =
+                    instantShareUrl ||
+                    `${window.location.origin.replace('://ais-dev-', '://ais-pre-')}${instantRoomPath}`;
                   void navigator.clipboard.writeText(fullUrl);
                   setCopiedRoomLink(true);
                   notify('Shareable live meeting room link copied to clipboard.', 'success');
@@ -2184,8 +2807,7 @@ export function LiveMeetingConsolePage() {
               </span>
             </div>
             <span className="font-mono text-[11px] text-neutral-500 truncate">
-              {window.location.origin}
-              {instantRoomPath}
+              {instantShareUrl || `${window.location.origin.replace('://ais-dev-', '://ais-pre-')}${instantRoomPath}`}
             </span>
           </div>
         </div>
@@ -2466,6 +3088,71 @@ export function LiveMeetingConsolePage() {
                   window and MetaMate will introduce itself and speak live.
                 </p>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Live 3D Female AI Presenter Video Stage (Active Whenever Agent Attends a Meeting) */}
+      {sessionActive && (
+        <div className="bg-white border border-neutral-200 rounded-xl p-4 grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
+          <div className="lg:col-span-5">
+            <FemalePresenter3D
+              displayName={`MetaMate AI (${agentRole})`}
+              voiceName={voiceName}
+              statusLabel={
+                humanTakeover
+                  ? 'Human Takeover Active'
+                  : paused
+                    ? 'Paused by Operator'
+                    : muted
+                      ? 'Muted'
+                      : aiState === 'Speaking'
+                        ? 'Speaking Live in Call'
+                        : connectionStatus
+              }
+              admitted={
+                engine === 'instant_room'
+                  ? instantAiAdmission === 'Connected'
+                  : connectionStatus === 'Connected' || connectionStatus === 'In Meeting'
+              }
+              isSpeaking={aiState === 'Speaking'}
+              isListening={aiState === 'Listening'}
+              isPresentingDemo={Boolean(consoleDemoStage?.active)}
+              isMuted={muted}
+              isPaused={paused || humanTakeover}
+              getAnalyser={() => outputAnalyserRef.current}
+              initialPreset="portrait"
+              initialTheme="executive"
+            />
+          </div>
+          <div className="lg:col-span-7 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-mono uppercase tracking-wider text-[#FF6B1A] font-semibold">
+                Live 3D Video Presenter Active
+              </p>
+              <span className="text-xs font-mono text-neutral-500">
+                Real-Time Lip-Sync · {voiceName} Voice
+              </span>
+            </div>
+            <h3 className="text-base font-bold text-[#0A0A0A]">
+              MetaMate AI ({agentRole}) is presenting live on camera
+            </h3>
+            <p className="text-xs text-neutral-600 leading-relaxed">
+              Your 3D female presenter animates in real time directly from Gemini Live speech audio—blinking naturally,
+              articulating lips to every syllable, nodding while listening, and gesturing during live product demos.
+              Switch between Portrait, Desk, and interactive 3D Orbit views directly on her video tile.
+            </p>
+            <div className="flex flex-wrap items-center gap-3 pt-1 text-xs text-neutral-600">
+              <span>Status: <strong className="text-[#0A0A0A]">{humanTakeover ? 'Human Takeover' : paused ? 'Paused' : muted ? 'Muted' : aiState}</strong></span>
+              <span aria-hidden="true">·</span>
+              <span>Connection: <strong className="text-[#0A0A0A]">{connectionStatus}</strong></span>
+              {engine === 'server_playwright' && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>Google Meet Virtual Camera: <strong className="text-[#0A0A0A]">Streaming Live</strong></span>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -2951,9 +3638,42 @@ export function LiveMeetingConsolePage() {
                     </ul>
                   </div>
                 </div>
+
+                {latestEmailDispatch && (
+                  <div className="p-3.5 bg-[#FAFAFA] border border-neutral-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2">
+                      <Mail className="w-4 h-4 text-[#FF6B1A]" />
+                      <span className="font-semibold text-[#0A0A0A]">
+                        Post-Call Email ({latestEmailDispatch.deliveryStatus}):
+                      </span>
+                      <span className="text-neutral-700 font-mono">
+                        {latestEmailDispatch.recipients.join(', ')}
+                      </span>
+                    </div>
+                    <span className="text-neutral-500">
+                      {latestEmailDispatch.deliveryStatus === 'Sent'
+                        ? 'Delivered via SMTP'
+                        : latestEmailDispatch.errorMessage || 'Saved in Workspace Email Outbox'}
+                    </span>
+                  </div>
+                )}
               </div>
             )
           )}
+        </div>
+      )}
+
+      {emailDispatches.length > 0 && !sessionActive && !finalReport && (
+        <div className="bg-white border border-neutral-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2">
+            <Mail className="w-4 h-4 text-[#FF6B1A]" />
+            <span className="font-semibold text-[#0A0A0A]">Latest Automated Email:</span>
+            <span className="text-neutral-700 truncate max-w-md">{emailDispatches[0].subject}</span>
+            <span className="font-mono text-neutral-500">({emailDispatches[0].deliveryStatus})</span>
+          </div>
+          <Link to="/dashboard/meetings" className="font-semibold text-[#FF6B1A] hover:underline">
+            View Dispatch Log &rarr;
+          </Link>
         </div>
       )}
 

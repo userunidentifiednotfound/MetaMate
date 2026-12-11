@@ -596,19 +596,19 @@ export const INITIAL_STATE: MetaMateState = {
     {
       id: 'int-notion',
       name: 'Notion Knowledge Base',
-      category: 'Knowledge',
+      category: 'Knowledge Management',
       description:
         'Continuously index release notes, battlecards, and objection-handling playbooks into agent memory.',
-      phaseLabel: 'Roadmap · Phase 3',
+      phaseLabel: 'Phase 3',
       waitlistRequested: false,
     },
     {
       id: 'int-linear',
       name: 'Linear',
-      category: 'Knowledge',
+      category: 'Product Management',
       description:
         'Convert prospect feature requests captured during live demonstrations into structured product insights.',
-      phaseLabel: 'Roadmap · Phase 3',
+      phaseLabel: 'Phase 3',
       waitlistRequested: false,
     },
   ],

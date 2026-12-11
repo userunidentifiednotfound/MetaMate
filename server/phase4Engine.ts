@@ -1,12 +1,9 @@
 import crypto from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
-  GEMINI_MODELS,
   Type,
-  extractUsageTokens,
+  executeGeminiWithModelFallback,
   getAiClient,
-  recordAiUsage,
-  withGeminiRetry,
 } from './geminiClient.ts';
 
 function nowIso(): string {
@@ -725,11 +722,13 @@ export async function generateMeetingReportWithGemini(
   );
 
   const ai = getAiClient();
-  const started = Date.now();
-  try {
-    const response = await withGeminiRetry(() =>
+  const { result: response } = await executeGeminiWithModelFallback({
+    db,
+    operation: 'phase4_meeting_report',
+    task: 'reasoning',
+    invoke: (modelName) =>
       ai.models.generateContent({
-        model: GEMINI_MODELS.reasoning,
+        model: modelName,
         contents: [
           {
             role: 'user',
@@ -840,19 +839,10 @@ ${demoActions.length ? JSON.stringify(demoActions, null, 2) : 'None recorded.'}`
             ],
           },
         },
-      })
-    );
+      }),
+  });
 
-    const tokens = extractUsageTokens(response);
-    recordAiUsage(db, {
-      operation: 'phase4_meeting_report',
-      model: GEMINI_MODELS.reasoning,
-      ...tokens,
-      latencyMs: Date.now() - started,
-      status: 'ok',
-    });
-
-    const parsed = JSON.parse(response.text || '{}');
+  const parsed = JSON.parse(response.text || '{}');
     const reportId = `mrpt-${crypto.randomUUID().slice(0, 8)}`;
     const generatedAt = nowIso();
 
@@ -951,18 +941,127 @@ ${demoActions.length ? JSON.stringify(demoActions, null, 2) : 'None recorded.'}`
       details: { meetingId, transcriptTurns: transcripts.length },
     });
 
-    broadcast?.('phase4:meeting_report_generated', report);
-    return report;
-  } catch (err) {
-    recordAiUsage(db, {
-      operation: 'phase4_meeting_report',
-      model: GEMINI_MODELS.reasoning,
-      latencyMs: Date.now() - started,
-      status: 'error',
-      errorMessage: err instanceof Error ? err.message : String(err),
-    });
-    throw err;
+  broadcast?.('phase4:meeting_report_generated', report);
+  return report;
+}
+
+export function persistFallbackMeetingReport(
+  db: DatabaseSync,
+  meetingId: string,
+  broadcast?: (event: string, payload: unknown) => void
+) {
+  const mtg = db.prepare('SELECT * FROM meetings WHERE id = ?').get(meetingId) as
+    | Record<string, unknown>
+    | undefined;
+  if (!mtg) {
+    throw new Error(`Meeting "${meetingId}" not found.`);
   }
+
+  const transcriptRows = db
+    .prepare('SELECT speaker, speaker_role, text, created_at FROM live_transcripts WHERE meeting_id = ? ORDER BY created_at ASC')
+    .all(meetingId) as Array<Record<string, unknown>>;
+
+  const transcripts = transcriptRows.map((t) => ({
+    speaker: String(t.speaker),
+    speakerRole: String(t.speaker_role),
+    text: String(t.text),
+    createdAt: String(t.created_at),
+  }));
+
+  const attendees = JSON.parse(String(mtg.attendees_json || '[]')) as string[];
+  const participants = Array.from(
+    new Set([
+      `${String(mtg.contact_name)} (${String(mtg.company)})`,
+      ...attendees,
+      'MetaMate AI Representative',
+    ])
+  );
+
+  const prospectTurns = transcripts.filter((t) => t.speakerRole === 'prospect');
+  const questionsAsked = prospectTurns.filter((t) => t.text.includes('?')).map((t) => `${t.speaker}: ${t.text}`).slice(0, 6);
+  const requirements = prospectTurns.slice(0, 5).map((t) => `${t.speaker}: ${t.text}`);
+  const summaryText =
+    transcripts.length > 0
+      ? `Completed "${String(mtg.title)}" with ${String(mtg.company)}. Captured ${transcripts.length} live conversation turns (${prospectTurns.length} participant turns) in ${String(mtg.language || 'English (US)')}.`
+      : `Completed "${String(mtg.title)}" with ${String(mtg.company)}. Purpose: ${String(mtg.purpose || 'Live consultation & demonstration')}.`;
+
+  const reportId = `mrpt-${crypto.randomUUID().slice(0, 8)}`;
+  const generatedAt = nowIso();
+  const salesAnalysis = {
+    leadQuality: prospectTurns.length >= 2 ? 'Warm' : 'Unverified',
+    conversionProbabilityPct: prospectTurns.length >= 2 ? 62 : 40,
+    conversionReasoning: 'Calculated from stored participant engagement and question count (deterministic transcript fallback).',
+    decisionMakerStatus: 'Not disclosed',
+    budgetSignals: ['Not disclosed'],
+    timelineUrgency: 'Not disclosed',
+    purchaseIntent: 'Evaluating',
+    objectionSeverity: 'Low',
+    dealRiskFactors: ['AI summarization unavailable — generated directly from stored SQLite transcripts'],
+    recommendedNextStep: 'Send meeting summary follow-up and schedule next stakeholder touchpoint.',
+  };
+
+  db.prepare(
+    `INSERT INTO meeting_reports (
+      id, meeting_id, meeting_title, meeting_date, company_name, prospect_name, prospect_email,
+      participants_json, duration_minutes, transcript_json, executive_summary, detailed_summary,
+      requirements_json, questions_asked_json, features_demonstrated_json, products_discussed_json,
+      pricing_discussed, objections_raised_json, competitor_mentions_json, customer_sentiment,
+      buying_signals_json, unresolved_questions_json, follow_up_recommendations_json,
+      sales_analysis_json, missing_fields_json, generation_source, generated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'deterministic_fallback', ?)
+    ON CONFLICT(meeting_id) DO UPDATE SET
+      transcript_json = excluded.transcript_json,
+      executive_summary = excluded.executive_summary,
+      detailed_summary = excluded.detailed_summary,
+      requirements_json = excluded.requirements_json,
+      questions_asked_json = excluded.questions_asked_json,
+      follow_up_recommendations_json = excluded.follow_up_recommendations_json,
+      sales_analysis_json = excluded.sales_analysis_json,
+      generation_source = 'deterministic_fallback',
+      generated_at = excluded.generated_at`
+  ).run(
+    reportId,
+    meetingId,
+    String(mtg.title),
+    String(mtg.date_time),
+    String(mtg.company),
+    String(mtg.contact_name || 'Participant'),
+    String(mtg.contact_email || ''),
+    JSON.stringify(participants),
+    Number(mtg.duration_minutes || 30),
+    JSON.stringify(transcripts),
+    summaryText,
+    summaryText,
+    JSON.stringify(requirements),
+    JSON.stringify(questionsAsked),
+    JSON.stringify([String(mtg.focus_module || 'MetaMate Live Demo')]),
+    JSON.stringify([String(mtg.focus_module || 'MetaMate Platform')]),
+    'Not disclosed',
+    JSON.stringify([]),
+    JSON.stringify([]),
+    'Neutral',
+    JSON.stringify([]),
+    JSON.stringify(questionsAsked),
+    JSON.stringify(['Review meeting transcript notes with the account team', 'Confirm technical follow-ups with prospect attendees']),
+    JSON.stringify(salesAnalysis),
+    JSON.stringify(['AI-synthesized objection scoring']),
+    generatedAt
+  );
+
+  const savedRow = db.prepare('SELECT * FROM meeting_reports WHERE meeting_id = ?').get(meetingId) as Record<string, unknown>;
+  const report = mapMeetingReportRow(savedRow);
+  appendAuditLog(db, {
+    actor: 'MetaMate Reporting Engine',
+    actorRole: 'Analyst',
+    originType: 'System Guardrail',
+    action: `Generated factual fallback post-meeting report for ${report.companyName}`,
+    entityType: 'meeting_report',
+    entityId: report.id,
+    outcome: 'Generated & Stored in SQLite (Transcript Fallback)',
+    details: { meetingId, transcriptTurns: transcripts.length },
+  });
+  broadcast?.('phase4:meeting_report_generated', report);
+  return report;
 }
 
 // ---------------------------------------------------------------------------
@@ -1129,11 +1228,13 @@ export async function draftFollowUpEmailWithGemini(db: DatabaseSync, leadId: str
   const lead = mapCrmLeadRow(row);
 
   const ai = getAiClient();
-  const started = Date.now();
-  try {
-    const response = await withGeminiRetry(() =>
+  const { result: response } = await executeGeminiWithModelFallback({
+    db,
+    operation: 'phase4_draft_followup_email',
+    task: 'reasoning',
+    invoke: (modelName) =>
       ai.models.generateContent({
-        model: GEMINI_MODELS.reasoning,
+        model: modelName,
         contents: [
           {
             role: 'user',
@@ -1163,19 +1264,10 @@ ${JSON.stringify(lead, null, 2)}`,
             required: ['subject', 'body', 'recommendedAction'],
           },
         },
-      })
-    );
+      }),
+  });
 
-    const tokens = extractUsageTokens(response);
-    recordAiUsage(db, {
-      operation: 'phase4_draft_followup_email',
-      model: GEMINI_MODELS.reasoning,
-      ...tokens,
-      latencyMs: Date.now() - started,
-      status: 'ok',
-    });
-
-    const parsed = JSON.parse(response.text || '{}') as {
+  const parsed = JSON.parse(response.text || '{}') as {
       subject: string;
       body: string;
       recommendedAction: string;
@@ -1205,20 +1297,10 @@ ${JSON.stringify(lead, null, 2)}`,
       outcome: 'Draft saved — held pending human approval (never auto-sent)',
     });
 
-    return {
-      lead: mapCrmLeadRow(db.prepare('SELECT * FROM crm_leads WHERE id = ?').get(leadId) as Record<string, unknown>),
-      draft,
-    };
-  } catch (err) {
-    recordAiUsage(db, {
-      operation: 'phase4_draft_followup_email',
-      model: GEMINI_MODELS.reasoning,
-      latencyMs: Date.now() - started,
-      status: 'error',
-      errorMessage: err instanceof Error ? err.message : String(err),
-    });
-    throw err;
-  }
+  return {
+    lead: mapCrmLeadRow(db.prepare('SELECT * FROM crm_leads WHERE id = ?').get(leadId) as Record<string, unknown>),
+    draft,
+  };
 }
 
 export function approveLeadDraftEmail(db: DatabaseSync, leadId: string, actor: string, actorRole: string) {
@@ -1507,11 +1589,13 @@ export async function askBusinessIntelligenceAnalyst(db: DatabaseSync, question:
   const alerts = listAlerts(db);
 
   const ai = getAiClient();
-  const started = Date.now();
-  try {
-    const response = await withGeminiRetry(() =>
+  const { result: response } = await executeGeminiWithModelFallback({
+    db,
+    operation: 'phase4_bi_analyst',
+    task: 'reasoning',
+    invoke: (modelName) =>
       ai.models.generateContent({
-        model: GEMINI_MODELS.reasoning,
+        model: modelName,
         contents: [
           {
             role: 'user',
@@ -1599,34 +1683,15 @@ MANAGEMENT QUESTION:
             ],
           },
         },
-      })
-    );
+      }),
+  });
 
-    const tokens = extractUsageTokens(response);
-    recordAiUsage(db, {
-      operation: 'phase4_bi_analyst',
-      model: GEMINI_MODELS.reasoning,
-      ...tokens,
-      latencyMs: Date.now() - started,
-      status: 'ok',
-    });
-
-    const parsed = JSON.parse(response.text || '{}');
-    return {
-      question,
-      generatedAt: nowIso(),
-      ...parsed,
-    };
-  } catch (err) {
-    recordAiUsage(db, {
-      operation: 'phase4_bi_analyst',
-      model: GEMINI_MODELS.reasoning,
-      latencyMs: Date.now() - started,
-      status: 'error',
-      errorMessage: err instanceof Error ? err.message : String(err),
-    });
-    throw err;
-  }
+  const parsed = JSON.parse(response.text || '{}');
+  return {
+    question,
+    generatedAt: nowIso(),
+    ...parsed,
+  };
 }
 
 // ---------------------------------------------------------------------------

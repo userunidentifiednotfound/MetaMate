@@ -4,7 +4,7 @@ import { useApp } from '../../context/AppContext';
 import { ResilientImage } from '../../components/ResilientImage';
 import { GoogleSignInButton } from '../../components/GoogleSignInButton';
 import { ASSETS } from '../../data/seedData';
-import type { AgentConfig, UserSettings } from '../../types/metamate';
+import { SPEECH_LANGUAGES, type AgentConfig, type UserSettings } from '../../types/metamate';
 
 export function SettingsPage() {
   const {
@@ -282,11 +282,11 @@ export function SettingsPage() {
               onChange={(e) => setAiLanguage(e.target.value)}
               className="w-full px-3.5 py-2.5 text-sm bg-white border border-neutral-300 rounded-lg focus:border-[#0A0A0A] focus:outline-none"
             >
-              <option value="English (US)">English (US)</option>
-              <option value="English (UK)">English (UK)</option>
-              <option value="German">German</option>
-              <option value="French">French</option>
-              <option value="Spanish">Spanish</option>
+              {SPEECH_LANGUAGES.map((lang) => (
+                <option key={lang} value={lang}>
+                  {lang}
+                </option>
+              ))}
             </select>
           </div>
         </div>

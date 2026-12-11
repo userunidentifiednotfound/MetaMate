@@ -1,6 +1,8 @@
 import type {
   AgentRole,
   CalendarEventRecord,
+  EmailDispatchRecord,
+  HumanJoinRequestRecord,
   Meeting,
   MeetingEventLog,
   ParticipationMode,
@@ -63,16 +65,20 @@ export const phase2Api = {
     companyWebsite?: string;
     contactName?: string;
     contactEmail?: string;
+    attendees?: string[] | string;
     meetLink: string;
+    meetingMode?: 'google_meet' | 'instant_room';
     dateTime: string;
     timeZone: string;
     durationMinutes: number;
     purpose: string;
     agentRole: AgentRole;
+    language?: string;
     focusModule: string;
     productModules?: string[];
+    sendInviteEmail?: boolean;
   }) =>
-    apiJson<{ meeting: Meeting }>('/api/meetings', {
+    apiJson<{ meeting: Meeting; emailDispatch?: EmailDispatchRecord | null }>('/api/meetings', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -151,6 +157,65 @@ export const phase2Api = {
     }),
 
   getLogs: () => apiJson<{ logs: MeetingEventLog[] }>('/api/logs'),
+
+  listEmails: (meetingId?: string) =>
+    apiJson<{ emails: EmailDispatchRecord[] }>(
+      meetingId ? `/api/emails?meetingId=${encodeURIComponent(meetingId)}` : '/api/emails'
+    ),
+
+  sendMeetingInvites: (meetingId: string, recipients?: string[] | string, actor?: string) =>
+    apiJson<{ emailDispatch: EmailDispatchRecord }>(
+      `/api/meetings/${encodeURIComponent(meetingId)}/send-invites`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ recipients, actor }),
+      }
+    ),
+
+  sendMeetingReportEmail: (meetingId: string, recipients?: string[] | string, actor?: string) =>
+    apiJson<{ report: unknown; emailDispatch: EmailDispatchRecord }>(
+      `/api/meetings/${encodeURIComponent(meetingId)}/send-report-email`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ recipients, actor }),
+      }
+    ),
+
+  listHumanRequests: () => apiJson<{ requests: HumanJoinRequestRecord[] }>('/api/human-requests'),
+
+  resolveHumanRequest: (id: string, decision: 'Accepted' | 'Declined', actorName?: string) =>
+    apiJson<{ request: HumanJoinRequestRecord }>(
+      `/api/human-requests/${encodeURIComponent(id)}/resolve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ decision, actorName }),
+      }
+    ),
+
+  launchScheduledInConsole: (payload: {
+    meetingId: string;
+    agentRole?: string;
+    language?: string;
+    voiceName?: string;
+    companyId?: string;
+    mode?: 'instant_room' | 'google_meet';
+  }) =>
+    apiJson<{
+      mode: 'instant_room' | 'google_meet';
+      meeting: Meeting;
+      roomCode?: string;
+      roomPath?: string;
+      meetingId?: string;
+      room?: unknown;
+      normalizedUrl?: string;
+      meetingCode?: string | null;
+      role: string;
+      language: string;
+      voiceName: string;
+    }>('/api/live-console/launch-scheduled', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };
 
 export interface WsInitPayload {
@@ -158,6 +223,8 @@ export interface WsInitPayload {
   calendarEvents: CalendarEventRecord[];
   logs: MeetingEventLog[];
   agentConfig: BackendAgentSettings;
+  humanJoinRequests?: HumanJoinRequestRecord[];
+  emailDispatches?: EmailDispatchRecord[];
 }
 
 export function createMeetingsWebSocket(handlers: {
@@ -169,6 +236,10 @@ export function createMeetingsWebSocket(handlers: {
   onCalendarSynced: (payload: { events: CalendarEventRecord[]; syncedAt: string | null }) => void;
   onAgentUpdated: (config: BackendAgentSettings) => void;
   onEmergencyStop: (payload: { count: number }) => void;
+  onHumanRequested?: (request: HumanJoinRequestRecord) => void;
+  onHumanRequestResolved?: (request: HumanJoinRequestRecord) => void;
+  onEmailDispatched?: (dispatch: EmailDispatchRecord) => void;
+  onIntegrationUpdated?: () => void;
 }) {
   let socket: WebSocket | null = null;
   let closedByUser = false;
@@ -217,6 +288,18 @@ export function createMeetingsWebSocket(handlers: {
             break;
           case 'session:emergency_stop':
             handlers.onEmergencyStop(msg.payload as { count: number });
+            break;
+          case 'human:requested':
+            handlers.onHumanRequested?.(msg.payload as HumanJoinRequestRecord);
+            break;
+          case 'human:request_resolved':
+            handlers.onHumanRequestResolved?.(msg.payload as HumanJoinRequestRecord);
+            break;
+          case 'email:dispatched':
+            handlers.onEmailDispatched?.(msg.payload as EmailDispatchRecord);
+            break;
+          case 'integration:subscription_updated':
+            handlers.onIntegrationUpdated?.();
             break;
         }
       } catch {

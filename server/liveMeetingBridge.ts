@@ -2,12 +2,24 @@ import crypto from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { WebSocket } from 'ws';
 import {
+  ActivityHandling,
+  EndSensitivity,
   Modality,
+  StartSensitivity,
   Type,
   type FunctionDeclaration,
   type LiveServerMessage,
 } from '@google/genai';
-import { GEMINI_MODELS, getLiveClient, isGeminiConfigured, recordAiUsage } from './geminiClient.ts';
+import {
+  GEMINI_MODELS,
+  connectLiveWithModelFallback,
+  getLiveClient,
+  isGeminiConfigured,
+  isModelUnavailableError,
+  markModelHealthy,
+  markModelTemporarilyDown,
+  recordAiUsage,
+} from './geminiClient.ts';
 import {
   extractDomainFromUtterance,
   getCompanyProduct,
@@ -21,12 +33,48 @@ import {
   updateLiveControlState,
 } from './demoEngine.ts';
 import { ROLE_STRATEGIES, analyzeSharedScreenFrame, appendTranscriptTurn } from './liveIntelligence.ts';
-import { appendAuditLog, generateMeetingReportWithGemini } from './phase4Engine.ts';
+import {
+  appendAuditLog,
+  generateMeetingReportWithGemini,
+  persistFallbackMeetingReport,
+} from './phase4Engine.ts';
+import { sendPostMeetingReportEmail } from './mailer.ts';
 import {
   PlaywrightGoogleMeetBot,
   clearBotBrowserProfile,
   hasSavedBotProfile,
 } from './playwrightMeetBot.ts';
+
+export const SUPPORTED_SPEECH_LANGUAGES = [
+  'English (US)',
+  'English (UK)',
+  'Spanish',
+  'French',
+  'German',
+  'Hindi',
+  'Telugu',
+  'Tamil',
+  'Portuguese',
+  'Japanese',
+  'Korean',
+  'Mandarin Chinese',
+  'Arabic',
+  'Auto-Match Participant Language',
+] as const;
+
+export function normalizeSpeechLanguage(input?: unknown): string {
+  const raw = String(input || '').trim();
+  const matched = SUPPORTED_SPEECH_LANGUAGES.find((l) => l.toLowerCase() === raw.toLowerCase());
+  return matched || 'English (US)';
+}
+
+export function buildLanguageInstruction(language: string): string {
+  const clean = normalizeSpeechLanguage(language);
+  if (clean === 'Auto-Match Participant Language') {
+    return `LANGUAGE MODE — AUTO-MATCH PARTICIPANT: Listen carefully to the language spoken or written by the participant in their latest turn, and immediately speak and reply fluently in that exact same language (Spanish, French, Hindi, Telugu, Tamil, German, English, Japanese, Arabic, etc.). Switch seamlessly whenever they switch languages.`;
+  }
+  return `MANDATORY SPOKEN & TRANSCRIPT LANGUAGE — ${clean}: Speak fluently, naturally, and idiomatically in ${clean} for all replies (unless a participant explicitly asks you to switch languages). Deliver product explanations and greetings warmly in ${clean}.`;
+}
 
 export const MANDATORY_AI_INTRODUCTION =
   "Hello everyone! I'm MetaMate, an AI-powered product demonstration assistant. I'll be helping with today's discussion and demonstrating the relevant product features.";
@@ -45,9 +93,11 @@ const LIVE_VOICE_IDS = new Set<string>(AVAILABLE_LIVE_VOICES.map((v) => v.id));
 interface LiveSessionContext {
   sessionId: string;
   meetingId: string;
+  meetingTitle: string;
   companyId: string;
   role: string;
   voiceName: string;
+  language: string;
   muted: boolean;
   paused: boolean;
   humanTakeover: boolean;
@@ -62,7 +112,46 @@ interface LiveSessionContext {
   joinGoogleMeet: boolean;
   monitorAudioLocally: boolean;
   lastAudioLevelEmitAt: number;
+  lastBargeInAt: number;
+  suppressAiAudioUntilTurnReset: boolean;
   closed: boolean;
+}
+
+interface ActiveBridgeHandle {
+  meetingId: string;
+  terminate: (endedBy: string, reason: string, dbStatus?: 'Completed' | 'Cancelled') => void;
+}
+
+const activeBridgeHandles = new Map<string, ActiveBridgeHandle>();
+let onBridgeMeetingUpdated: ((meetingId: string) => void) | null = null;
+
+export function registerBridgeMeetingNotifier(cb: (meetingId: string) => void): void {
+  onBridgeMeetingUpdated = cb;
+}
+
+export function endLiveBridgeSessionByMeetingId(
+  meetingId: string,
+  endedBy = 'Workspace Operator',
+  reason?: string,
+  dbStatus: 'Completed' | 'Cancelled' = 'Completed'
+): boolean {
+  let matched = false;
+  for (const handle of activeBridgeHandles.values()) {
+    if (handle.meetingId === meetingId) {
+      handle.terminate(endedBy, reason || `Meeting finished — ended by ${endedBy}.`, dbStatus);
+      matched = true;
+    }
+  }
+  return matched;
+}
+
+export function endAllLiveBridgeSessions(endedBy = 'Workspace Operator'): number {
+  let count = 0;
+  for (const handle of activeBridgeHandles.values()) {
+    handle.terminate(endedBy, `Emergency stop triggered by ${endedBy}. Meeting finished.`, 'Completed');
+    count += 1;
+  }
+  return count;
 }
 
 const LIVE_TOOLS: FunctionDeclaration[] = [
@@ -166,10 +255,12 @@ function buildLiveSystemInstruction(
     companyId: string;
     role: string;
     meetingTitle: string;
+    language?: string;
   }
 ): string {
   const company = getCompanyProduct(db, params.companyId) || getCompanyProduct(db, 'co-metamate-self');
   const roleSpec = ROLE_STRATEGIES[params.role] || ROLE_STRATEGIES['Sales Manager'];
+  const langRule = buildLanguageInstruction(params.language || 'English (US)');
   const modulesList = company
     ? company.profile.softwareModules.map((m) => `- ${m.name} (${m.category}): ${m.summary}`).join('\n')
     : 'No product modules indexed yet.';
@@ -180,6 +271,8 @@ function buildLiveSystemInstruction(
     : 'Contact Sales for pricing.';
 
   return `You are MetaMate, a real-time autonomous AI ${roleSpec.title} participating in a live meeting ("${params.meetingTitle}").
+
+${langRule}
 
 MANDATORY IDENTITY & DISCLOSURE:
 - You MUST always transparently identify yourself as an AI assistant when introducing yourself or when asked.
@@ -207,7 +300,8 @@ LIVE CONVERSATION DISCIPLINE:
 5. Always call search_product_knowledge before answering detailed product, API, security, or pricing questions so every answer is grounded in verified documentation. Never invent features, roadmap dates, or dollar pricing.
 6. When a prospect asks to see a feature or says "yes, show me", call present_live_demo or trigger_software_demo with the relevant module and narrate what you are demonstrating clearly.
 7. If a participant shares their screen, connect what you see in the streamed video frames directly to the product modules and answer questions about the visible screen accurately.
-8. NEVER confirm deals, commit custom discounts, accept contracts, promise delivery dates, or perform destructive/financial actions. Call escalate_to_human immediately for any such request and politely inform the prospect that a human representative will confirm it.`;
+8. NEVER confirm deals, commit custom discounts, accept contracts, promise delivery dates, or perform destructive/financial actions. Call escalate_to_human immediately for any such request and politely inform the prospect that a human representative will confirm it.
+9. MID-SPEECH INTERRUPTION & LATEST-REQUEST RULE: If a participant speaks or asks a new question while you are talking, stop your previous sentence immediately, listen carefully, and continue by answering their LATEST request directly without repeating the interrupted point.`;
 }
 
 function sendJsonSafe(ws: WebSocket, event: string, payload: unknown): void {
@@ -224,6 +318,7 @@ export async function attachGeminiLiveMeetingSocket(
   let ctx: LiveSessionContext | null = null;
   let liveSession: Awaited<ReturnType<ReturnType<typeof getLiveClient>['live']['connect']>> | null = null;
   let meetBot: PlaywrightGoogleMeetBot | null = null;
+  const socketKey = crypto.randomUUID();
 
   const flushTranscriptBuffers = (force = false) => {
     if (!ctx) return;
@@ -265,6 +360,7 @@ export async function attachGeminiLiveMeetingSocket(
   };
 
   const cleanup = () => {
+    activeBridgeHandles.delete(socketKey);
     if (ctx && !ctx.closed) {
       ctx.closed = true;
       flushTranscriptBuffers(true);
@@ -282,6 +378,32 @@ export async function attachGeminiLiveMeetingSocket(
       }
       liveSession = null;
     }
+  };
+
+  const terminateBridgeSession = (
+    endedBy: string,
+    reason: string,
+    dbStatus: 'Completed' | 'Cancelled' = 'Completed'
+  ) => {
+    const meetingId = ctx?.meetingId;
+    const sessionId = ctx?.sessionId || null;
+    cleanup();
+    if (meetingId) {
+      db.prepare(
+        `UPDATE meetings SET status = ?, connection_status = 'Ended', ended_at = ? WHERE id = ?`
+      ).run(dbStatus, new Date().toISOString(), meetingId);
+      onBridgeMeetingUpdated?.(meetingId);
+    }
+    sendJsonSafe(ws, 'audio:interrupted', { interrupted: true, reason: 'meeting_ended' });
+    sendJsonSafe(ws, 'meet:status', { connectionStatus: 'Ended', detail: reason });
+    sendJsonSafe(ws, 'session:status', { sessionId, geminiStatus: 'Ended' });
+    sendJsonSafe(ws, 'meeting:ended', {
+      meetingId: meetingId || null,
+      endedBy,
+      endedAt: new Date().toISOString(),
+      reason,
+      status: dbStatus,
+    });
   };
 
   ws.on('close', cleanup);
@@ -315,6 +437,7 @@ export async function attachGeminiLiveMeetingSocket(
       const role = ROLE_STRATEGIES[String(msg.role || '')] ? String(msg.role) : 'Sales Manager';
       const requestedVoice = String(msg.voiceName || 'Kore').trim();
       const voiceName = LIVE_VOICE_IDS.has(requestedVoice) ? requestedVoice : 'Kore';
+      const language = normalizeSpeechLanguage(msg.language);
 
       if (!meetingId) {
         sendJsonSafe(ws, 'session:error', { error: 'meetingId is required to start a Gemini Live session.' });
@@ -333,9 +456,11 @@ export async function attachGeminiLiveMeetingSocket(
       ctx = {
         sessionId: `live-${crypto.randomUUID().slice(0, 8)}`,
         meetingId,
+        meetingTitle,
         companyId,
         role,
         voiceName,
+        language,
         muted: false,
         paused: false,
         humanTakeover: false,
@@ -350,8 +475,16 @@ export async function attachGeminiLiveMeetingSocket(
         joinGoogleMeet,
         monitorAudioLocally,
         lastAudioLevelEmitAt: 0,
+        lastBargeInAt: 0,
+        suppressAiAudioUntilTurnReset: false,
         closed: false,
       };
+      activeBridgeHandles.set(socketKey, {
+        meetingId,
+        terminate: terminateBridgeSession,
+      });
+
+      db.prepare('UPDATE meetings SET language = ? WHERE id = ?').run(language, meetingId);
 
       updateLiveControlState(db, meetingId, {
         agentPaused: false,
@@ -365,6 +498,7 @@ export async function attachGeminiLiveMeetingSocket(
         companyId,
         role,
         meetingTitle,
+        language,
       });
 
       sendJsonSafe(ws, 'session:status', {
@@ -373,46 +507,63 @@ export async function attachGeminiLiveMeetingSocket(
         model: GEMINI_MODELS.live,
         voiceName,
         role,
+        language,
         companyId,
       });
 
       const connectStarted = Date.now();
+      let activeLiveModel: string = GEMINI_MODELS.live;
       try {
         const liveAi = getLiveClient();
-        liveSession = await liveAi.live.connect({
-          model: GEMINI_MODELS.live,
-          config: {
-            responseModalities: [Modality.AUDIO],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName },
+        const { session: connectedSession, modelUsed } = await connectLiveWithModelFallback({
+          operation: 'gemini_live_connect',
+          connect: (candidateModel) => {
+            activeLiveModel = candidateModel;
+            return liveAi.live.connect({
+              model: candidateModel,
+              config: {
+                responseModalities: [Modality.AUDIO],
+                speechConfig: {
+                  voiceConfig: {
+                    prebuiltVoiceConfig: { voiceName },
+                  },
+                },
+                inputAudioTranscription: {},
+                outputAudioTranscription: {},
+                realtimeInputConfig: {
+                  automaticActivityDetection: {
+                    disabled: false,
+                    startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
+                    endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
+                    prefixPaddingMs: 250,
+                    silenceDurationMs: 650,
+                  },
+                  activityHandling: ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
+                },
+                tools: [{ functionDeclarations: LIVE_TOOLS }],
+                systemInstruction,
               },
-            },
-            inputAudioTranscription: {},
-            outputAudioTranscription: {},
-            tools: [{ functionDeclarations: LIVE_TOOLS }],
-            systemInstruction,
-          },
-          callbacks: {
-            onopen: () => {
-              if (!ctx) return;
-              const connectMs = Date.now() - connectStarted;
-              recordAiUsage(db, {
-                operation: 'gemini_live_connect',
-                model: GEMINI_MODELS.live,
-                latencyMs: connectMs,
-                status: 'ok',
-              });
-              sendJsonSafe(ws, 'session:status', {
-                sessionId: ctx.sessionId,
-                geminiStatus: 'Connected',
-                model: GEMINI_MODELS.live,
-                voiceName: ctx.voiceName,
-                role: ctx.role,
-                companyId: ctx.companyId,
-                connectLatencyMs: connectMs,
-              });
-            },
+              callbacks: {
+                onopen: () => {
+                  if (!ctx) return;
+                  markModelHealthy(activeLiveModel);
+                  const connectMs = Date.now() - connectStarted;
+                  recordAiUsage(db, {
+                    operation: 'gemini_live_connect',
+                    model: activeLiveModel,
+                    latencyMs: connectMs,
+                    status: 'ok',
+                  });
+                  sendJsonSafe(ws, 'session:status', {
+                    sessionId: ctx.sessionId,
+                    geminiStatus: 'Connected',
+                    model: activeLiveModel,
+                    voiceName: ctx.voiceName,
+                    role: ctx.role,
+                    companyId: ctx.companyId,
+                    connectLatencyMs: connectMs,
+                  });
+                },
             onmessage: async (message: LiveServerMessage) => {
               if (!ctx || ctx.closed) return;
               const content = message.serverContent;
@@ -420,6 +571,12 @@ export async function attachGeminiLiveMeetingSocket(
               // Real-time input speech transcription (participant speaking)
               if (content?.inputTranscription?.text) {
                 const chunk = content.inputTranscription.text;
+                if (!ctx.suppressAiAudioUntilTurnReset && ctx.outputTranscriptBuffer.trim()) {
+                  ctx.suppressAiAudioUntilTurnReset = true;
+                  flushTranscriptBuffers(true);
+                  if (meetBot) void meetBot.flushMeetAudio();
+                  sendJsonSafe(ws, 'audio:interrupted', { interrupted: true, reason: 'barge_in' });
+                }
                 ctx.inputTranscriptBuffer += chunk;
                 ctx.lastUserAudioAt = Date.now();
                 ctx.awaitingFirstAudioChunk = true;
@@ -429,21 +586,9 @@ export async function attachGeminiLiveMeetingSocket(
                 });
               }
 
-              // Real-time output speech transcription (MetaMate speaking)
-              if (content?.outputTranscription?.text) {
-                // Flush participant transcript once model starts responding
-                if (ctx.inputTranscriptBuffer.trim()) {
-                  flushTranscriptBuffers(true);
-                }
-                ctx.outputTranscriptBuffer += content.outputTranscription.text;
-                sendJsonSafe(ws, 'transcript:interim', {
-                  speakerRole: 'agent',
-                  text: ctx.outputTranscriptBuffer,
-                });
-              }
-
               // Interruption / barge-in detection
               if (content?.interrupted) {
+                ctx.suppressAiAudioUntilTurnReset = false;
                 ctx.awaitingFirstAudioChunk = false;
                 if (ctx.outputTranscriptBuffer.trim()) {
                   flushTranscriptBuffers(true);
@@ -451,12 +596,36 @@ export async function attachGeminiLiveMeetingSocket(
                 if (meetBot) {
                   void meetBot.flushMeetAudio();
                 }
-                sendJsonSafe(ws, 'audio:interrupted', { interrupted: true });
+                sendJsonSafe(ws, 'audio:interrupted', { interrupted: true, reason: 'gemini_vad' });
+              }
+
+              // Real-time output speech transcription (MetaMate speaking)
+              if (content?.outputTranscription?.text) {
+                // Flush participant transcript once model starts responding
+                if (ctx.inputTranscriptBuffer.trim()) {
+                  flushTranscriptBuffers(true);
+                  ctx.suppressAiAudioUntilTurnReset = false;
+                } else if (ctx.suppressAiAudioUntilTurnReset && Date.now() - ctx.lastBargeInAt > 450) {
+                  ctx.suppressAiAudioUntilTurnReset = false;
+                }
+                if (!ctx.suppressAiAudioUntilTurnReset) {
+                  ctx.outputTranscriptBuffer += content.outputTranscription.text;
+                  sendJsonSafe(ws, 'transcript:interim', {
+                    speakerRole: 'agent',
+                    text: ctx.outputTranscriptBuffer,
+                  });
+                }
               }
 
               // Streaming 24kHz PCM audio output
               for (const part of content?.modelTurn?.parts ?? []) {
                 if (part.inlineData?.data) {
+                  if (ctx.suppressAiAudioUntilTurnReset) {
+                    if (Date.now() - ctx.lastBargeInAt < 1800) {
+                      continue;
+                    }
+                    ctx.suppressAiAudioUntilTurnReset = false;
+                  }
                   if (ctx.awaitingFirstAudioChunk) {
                     ctx.lastTurnLatencyMs = Math.max(1, Date.now() - ctx.lastUserAudioAt);
                     ctx.awaitingFirstAudioChunk = false;
@@ -481,6 +650,7 @@ export async function attachGeminiLiveMeetingSocket(
               }
 
               if (content?.turnComplete) {
+                ctx.suppressAiAudioUntilTurnReset = false;
                 flushTranscriptBuffers(true);
                 sendJsonSafe(ws, 'agent:turn_complete', {
                   latencyMs: ctx.lastTurnLatencyMs,
@@ -713,9 +883,12 @@ export async function attachGeminiLiveMeetingSocket(
                   : typeof errEvent === 'object' && errEvent && 'message' in errEvent
                     ? String((errEvent as { message: unknown }).message)
                     : 'Gemini Live API stream error.';
+              if (isModelUnavailableError(errMsg)) {
+                markModelTemporarilyDown(activeLiveModel, errMsg);
+              }
               recordAiUsage(db, {
                 operation: 'gemini_live_error',
-                model: GEMINI_MODELS.live,
+                model: activeLiveModel,
                 latencyMs: 0,
                 status: 'error',
                 errorMessage: errMsg,
@@ -729,7 +902,11 @@ export async function attachGeminiLiveMeetingSocket(
               });
             },
           },
+            });
+          },
         });
+        liveSession = connectedSession;
+        void modelUsed;
 
         // Launch real server-side Playwright Chromium into Google Meet when requested
         if (joinGoogleMeet && meetUrl && ctx && !ctx.closed) {
@@ -820,15 +997,36 @@ export async function attachGeminiLiveMeetingSocket(
             },
             onMeetingEnded: async (reason) => {
               if (activeCtx.closed) return;
+              const endedAt = new Date().toISOString();
               sendJsonSafe(ws, 'meet:status', { connectionStatus: 'Ended', detail: reason });
               cleanup();
               try {
                 db.prepare(
                   `UPDATE meetings SET status = 'Completed', connection_status = 'Ended', ended_at = ? WHERE id = ?`
-                ).run(new Date().toISOString(), activeCtx.meetingId);
+                ).run(endedAt, activeCtx.meetingId);
+                onBridgeMeetingUpdated?.(activeCtx.meetingId);
+                sendJsonSafe(ws, 'meeting:ended', {
+                  meetingId: activeCtx.meetingId,
+                  endedBy: 'Google Meet Host',
+                  endedAt,
+                  reason,
+                  status: 'Completed',
+                });
                 sendJsonSafe(ws, 'report:generating', { meetingId: activeCtx.meetingId });
-                const report = await generateMeetingReportWithGemini(db, activeCtx.meetingId, broadcastWorkspaceWs);
+                let report;
+                try {
+                  report = await generateMeetingReportWithGemini(db, activeCtx.meetingId, broadcastWorkspaceWs);
+                } catch {
+                  report = persistFallbackMeetingReport(db, activeCtx.meetingId, broadcastWorkspaceWs);
+                }
                 sendJsonSafe(ws, 'report:ready', { report });
+                const emailDispatch = await sendPostMeetingReportEmail(
+                  db,
+                  { id: activeCtx.meetingId },
+                  report,
+                  broadcastWorkspaceWs
+                );
+                sendJsonSafe(ws, 'report:emailed', { report, emailDispatch });
               } catch (repErr) {
                 sendJsonSafe(ws, 'report:error', {
                   error: repErr instanceof Error ? repErr.message : 'Report generation failed.',
@@ -973,8 +1171,23 @@ export async function attachGeminiLiveMeetingSocket(
     }
 
     // -----------------------------------------------------------------------
-    // 2. Real-Time 16kHz PCM Audio Input Streaming
+    // 2. Real-Time 16kHz PCM Audio Input Streaming & Mid-Speech Barge-In
     // -----------------------------------------------------------------------
+    if (type === 'barge_in') {
+      if (ctx.paused || ctx.humanTakeover) return;
+      if (Date.now() - ctx.lastBargeInAt > 300) {
+        ctx.lastBargeInAt = Date.now();
+        ctx.suppressAiAudioUntilTurnReset = true;
+        ctx.awaitingFirstAudioChunk = false;
+        if (ctx.outputTranscriptBuffer.trim()) {
+          flushTranscriptBuffers(true);
+        }
+        if (meetBot) void meetBot.flushMeetAudio();
+        sendJsonSafe(ws, 'audio:interrupted', { interrupted: true, reason: 'barge_in' });
+      }
+      return;
+    }
+
     if (type === 'audio_in') {
       if (ctx.paused || ctx.humanTakeover) return;
       const b64 = String(msg.data || '');
@@ -1128,10 +1341,26 @@ export async function attachGeminiLiveMeetingSocket(
           enrichedText = `${text}\n\n[LIVE INTERACTIVE METAMATE SCREEN OPENED: ${picked.title} (${picked.routePath})]. Walk the prospect through what is now live on screen in 2-3 natural sentences!`;
         }
 
+        if (ctx.outputTranscriptBuffer.trim()) {
+          ctx.lastBargeInAt = Date.now();
+          flushTranscriptBuffers(true);
+          if (meetBot) void meetBot.flushMeetAudio();
+          sendJsonSafe(ws, 'audio:interrupted', { interrupted: true, reason: 'new_request' });
+        }
+        ctx.suppressAiAudioUntilTurnReset = false;
         ctx.lastUserAudioAt = Date.now();
         ctx.awaitingFirstAudioChunk = true;
         liveSession.sendClientContent({
-          turns: [{ role: 'user', parts: [{ text: enrichedText }] }],
+          turns: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: `[LATEST PARTICIPANT REQUEST — Stop any prior unfinished topic and address this latest request directly]:\n${enrichedText}`,
+                },
+              ],
+            },
+          ],
           turnComplete: true,
         });
       }
@@ -1222,31 +1451,82 @@ export async function attachGeminiLiveMeetingSocket(
     }
 
     // -----------------------------------------------------------------------
-    // 7. End Meeting & Generate Real Post-Meeting Report
+    // 6b. Live Mid-Call Language Switching (without dropping session)
+    // -----------------------------------------------------------------------
+    if (type === 'set_language') {
+      const nextLanguage = normalizeSpeechLanguage(msg.language);
+      ctx.language = nextLanguage;
+      db.prepare('UPDATE meetings SET language = ? WHERE id = ?').run(nextLanguage, ctx.meetingId);
+      const updatedInstruction = buildLiveSystemInstruction(db, {
+        companyId: ctx.companyId,
+        role: ctx.role,
+        meetingTitle: ctx.meetingTitle,
+        language: nextLanguage,
+      });
+      try {
+        liveSession.sendContextUpdate({ systemInstruction: updatedInstruction });
+      } catch {
+        // fallback handled via content cue below
+      }
+      sendJsonSafe(ws, 'session:language_updated', { language: nextLanguage });
+      onBridgeMeetingUpdated?.(ctx.meetingId);
+      if (msg.announce !== false && !ctx.paused && !ctx.humanTakeover) {
+        ctx.suppressAiAudioUntilTurnReset = false;
+        ctx.lastUserAudioAt = Date.now();
+        ctx.awaitingFirstAudioChunk = true;
+        liveSession.sendClientContent({
+          turns: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: `[LANGUAGE SWITCH] Please continue the meeting from this point forward in ${nextLanguage}. Briefly acknowledge the switch in ${nextLanguage} in one short sentence.`,
+                },
+              ],
+            },
+          ],
+          turnComplete: true,
+        });
+      }
+      return;
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. End Meeting & Generate Real Post-Meeting Report + Auto Email
     // -----------------------------------------------------------------------
     if (type === 'end_meeting' || type === 'stop') {
       const meetingId = ctx.meetingId;
-      cleanup();
-
-      db.prepare(
-        `UPDATE meetings SET status = 'Completed', connection_status = 'Ended', ended_at = ? WHERE id = ?`
-      ).run(new Date().toISOString(), meetingId);
-
-      sendJsonSafe(ws, 'session:status', {
-        sessionId: ctx.sessionId,
-        geminiStatus: 'Ended',
-      });
+      const endedAt = new Date().toISOString();
+      const endedBy = String(msg.endedBy || 'Live Console Operator');
+      terminateBridgeSession(endedBy, `Meeting finished — ended by ${endedBy}.`, 'Completed');
 
       if (type === 'end_meeting') {
         try {
           sendJsonSafe(ws, 'report:generating', { meetingId });
-          const report = await generateMeetingReportWithGemini(db, meetingId, broadcastWorkspaceWs);
+          let report;
+          try {
+            report = await generateMeetingReportWithGemini(db, meetingId, broadcastWorkspaceWs);
+          } catch {
+            report = persistFallbackMeetingReport(db, meetingId, broadcastWorkspaceWs);
+          }
           sendJsonSafe(ws, 'report:ready', { report });
+          const emailDispatch = await sendPostMeetingReportEmail(
+            db,
+            { id: meetingId },
+            report,
+            broadcastWorkspaceWs
+          );
+          sendJsonSafe(ws, 'report:emailed', { report, emailDispatch });
         } catch (err) {
           sendJsonSafe(ws, 'report:error', {
             error: err instanceof Error ? err.message : 'Failed to generate post-meeting report.',
           });
         }
+      } else {
+        db.prepare(
+          `UPDATE meetings SET status = 'Completed', connection_status = 'Ended', ended_at = ? WHERE id = ?`
+        ).run(endedAt, meetingId);
+        onBridgeMeetingUpdated?.(meetingId);
       }
     }
   });

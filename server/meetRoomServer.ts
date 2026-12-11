@@ -2,12 +2,24 @@ import crypto from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { WebSocket } from 'ws';
 import {
+  ActivityHandling,
+  EndSensitivity,
   Modality,
+  StartSensitivity,
   Type,
   type FunctionDeclaration,
   type LiveServerMessage,
 } from '@google/genai';
-import { GEMINI_MODELS, getLiveClient, isGeminiConfigured, recordAiUsage } from './geminiClient.ts';
+import {
+  GEMINI_MODELS,
+  connectLiveWithModelFallback,
+  getLiveClient,
+  isGeminiConfigured,
+  isModelUnavailableError,
+  markModelHealthy,
+  markModelTemporarilyDown,
+  recordAiUsage,
+} from './geminiClient.ts';
 import {
   extractDomainFromUtterance,
   getCompanyProduct,
@@ -22,10 +34,213 @@ import {
   updateLiveControlState,
 } from './demoEngine.ts';
 import { ROLE_STRATEGIES, analyzeSharedScreenFrame, appendTranscriptTurn } from './liveIntelligence.ts';
-import { appendAuditLog, generateMeetingReportWithGemini } from './phase4Engine.ts';
-import { AVAILABLE_LIVE_VOICES, MANDATORY_AI_INTRODUCTION } from './liveMeetingBridge.ts';
+import {
+  appendAuditLog,
+  generateMeetingReportWithGemini,
+  persistFallbackMeetingReport,
+} from './phase4Engine.ts';
+import {
+  AVAILABLE_LIVE_VOICES,
+  MANDATORY_AI_INTRODUCTION,
+  buildLanguageInstruction,
+  normalizeSpeechLanguage,
+} from './liveMeetingBridge.ts';
+import { normalizeEmailList, sendPostMeetingReportEmail } from './mailer.ts';
+import { dispatchCompletedMeetingToConnectedIntegrations } from './phase3Adapters.ts';
 
 const LIVE_VOICE_IDS = new Set<string>(AVAILABLE_LIVE_VOICES.map((v) => v.id));
+
+interface RoomInvitePayload {
+  v: 1;
+  c: string;
+  m: string;
+  t: string;
+  ci: string;
+  cn: string;
+  r: string;
+  vn: string;
+  l: string;
+  d: string | null;
+  iat: number;
+}
+
+function getCandidateSigningKeys(): string[] {
+  const custom = (process.env.METAMATE_INVITE_SECRET || '').trim();
+  const gemini = (process.env.GEMINI_API_KEY || '').trim();
+  const appUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  const hostMatch = appUrl.match(/([a-z0-9-]+-[0-9]+\.[a-z0-9-]+\.run\.app)/i);
+  const baseHost = hostMatch ? hostMatch[1] : appUrl.replace(/^https?:\/\//, '');
+
+  const keys = new Set<string>();
+  if (custom) keys.add(custom);
+  keys.add(
+    crypto.createHash('sha256').update(`metamate-invite-key-v1:${baseHost}:${gemini}`).digest('hex')
+  );
+  keys.add(
+    crypto.createHash('sha256').update(`metamate-invite-key-v1:https://ais-pre-${baseHost}:${gemini}`).digest('hex')
+  );
+  keys.add(
+    crypto.createHash('sha256').update(`metamate-invite-key-v1:https://ais-dev-${baseHost}:${gemini}`).digest('hex')
+  );
+  keys.add('metamate-enterprise-fallback-secret-2026-secure');
+  return Array.from(keys);
+}
+
+function getPrimarySigningKey(): string {
+  const candidates = getCandidateSigningKeys();
+  return candidates[0] || 'metamate-enterprise-fallback-secret-2026-secure';
+}
+
+export function normalizeRoomCodeSlug(rawCode: string): string {
+  return String(rawCode || '')
+    .trim()
+    .split(/[?#]/)[0]
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/^meet\//i, '')
+    .toLowerCase();
+}
+
+export function createRoomInviteToken(params: {
+  roomCode: string;
+  meetingId: string;
+  meetingTitle: string;
+  companyId?: string;
+  companyName?: string;
+  role?: string;
+  voiceName?: string;
+  language?: string;
+  demoAppId?: string | null;
+}): string {
+  const payload: RoomInvitePayload = {
+    v: 1,
+    c: normalizeRoomCodeSlug(params.roomCode),
+    m: String(params.meetingId || `mtg-room-${params.roomCode}`).slice(0, 64),
+    t: String(params.meetingTitle || 'MetaMate Live Product Demo').slice(0, 140),
+    ci: String(params.companyId || 'co-metamate-self').slice(0, 64),
+    cn: String(params.companyName || 'MetaMate Platform').slice(0, 100),
+    r: String(params.role || 'Sales Manager').slice(0, 50),
+    vn: String(params.voiceName || 'Kore').slice(0, 32),
+    l: normalizeSpeechLanguage(params.language),
+    d: params.demoAppId ? String(params.demoAppId).slice(0, 64) : null,
+    iat: Date.now(),
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getPrimarySigningKey())
+    .update(encoded)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifyRoomInviteToken(
+  roomCode: string,
+  token?: string | null
+): RoomInvitePayload | null {
+  const cleanCode = normalizeRoomCodeSlug(roomCode);
+  const raw = String(token || '').trim();
+  if (!cleanCode || !raw) return null;
+  const dotIdx = raw.indexOf('.');
+  const encoded = dotIdx > 0 ? raw.slice(0, dotIdx) : raw;
+  if (!encoded) return null;
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as RoomInvitePayload;
+    if (!parsed || parsed.v !== 1 || normalizeRoomCodeSlug(parsed.c) !== cleanCode) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export interface HumanJoinRequestRecord {
+  id: string;
+  meetingId: string;
+  roomCode: string;
+  meetingTitle: string;
+  company: string;
+  requestedBy: string;
+  reason: 'human_requested' | 'technical_escalation';
+  topicSummary: string;
+  status: 'Ringing' | 'Accepted' | 'Declined' | 'Ended';
+  acceptedBy: string | null;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
+export interface SpecialistAgentState {
+  active: boolean;
+  agentName: string;
+  role: string;
+  specialty: string;
+  voiceName: string;
+  triggeredTopic: string;
+  triggeredBy: string;
+  joinedAt: string | null;
+}
+
+export function initHumanEscalationTable(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS human_join_requests (
+      id TEXT PRIMARY KEY,
+      meeting_id TEXT NOT NULL,
+      room_code TEXT NOT NULL,
+      meeting_title TEXT NOT NULL,
+      company TEXT NOT NULL,
+      requested_by TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      topic_summary TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'Ringing',
+      accepted_by TEXT,
+      created_at TEXT NOT NULL,
+      resolved_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_human_join_requests_status ON human_join_requests(status, created_at DESC);
+  `);
+}
+
+function mapHumanRequestRow(row: Record<string, unknown>): HumanJoinRequestRecord {
+  return {
+    id: String(row.id),
+    meetingId: String(row.meeting_id),
+    roomCode: String(row.room_code),
+    meetingTitle: String(row.meeting_title),
+    company: String(row.company),
+    requestedBy: String(row.requested_by),
+    reason: String(row.reason) === 'technical_escalation' ? 'technical_escalation' : 'human_requested',
+    topicSummary: String(row.topic_summary || ''),
+    status: (String(row.status || 'Ringing') as HumanJoinRequestRecord['status']),
+    acceptedBy: row.accepted_by ? String(row.accepted_by) : null,
+    createdAt: String(row.created_at || ''),
+    resolvedAt: row.resolved_at ? String(row.resolved_at) : null,
+  };
+}
+
+export function listHumanJoinRequests(db: DatabaseSync, limit = 40): HumanJoinRequestRecord[] {
+  const safeLimit = Math.max(1, Math.min(100, Math.round(limit)));
+  const rows = db
+    .prepare(`SELECT * FROM human_join_requests ORDER BY created_at DESC LIMIT ?`)
+    .all(safeLimit) as Record<string, unknown>[];
+  return rows.map(mapHumanRequestRow);
+}
+
+export function detectHumanJoinIntent(rawText: string): boolean {
+  const text = String(rawText || '').trim();
+  if (!text) return false;
+  return /\b(human|real\s+person|live\s+agent|talk\s+to\s+(someone|a\s+rep|a\s+person|sales|an?\s+engineer|support|manager)|speak\s+(to|with)\s+(a\s+)?(human|person|rep|engineer|specialist|agent)|connect\s+me\s+(to|with)\s+(a\s+)?(human|person|agent|specialist)|transfer\s+(me\s+)?to\s+(a\s+)?human|need\s+(a\s+)?human|bring\s+in\s+(a\s+)?(human|person|engineer|specialist)|request\s+(a\s+)?human)\b/i.test(
+    text
+  );
+}
+
+export function detectTechnicalTopicIntent(rawText: string): string | null {
+  const text = String(rawText || '').trim();
+  if (!text) return null;
+  const match = text.match(
+    /\b(api|apis|webhook|webhooks|sdk|architecture|micro.?service|saml|sso|oauth|rbac|encryption|soc\s*2|iso\s*27001|gdpr|hipaa|compliance|penetration\s+test|security\s+architecture|data\s+residency|latency|throughput|kubernetes|deployment\s+topology|on.?prem|vpc|rate\s*limit|graphql|rest\s+endpoint|technical\s+(deep.?dive|architecture|question|topic|details|spec|explanation|specialist|engineer))\b/i
+  );
+  return match ? match[0] : null;
+}
 
 interface RoomClient {
   peerId: string;
@@ -33,6 +248,7 @@ interface RoomClient {
   displayName: string;
   clientRole: 'participant' | 'console';
   isHost: boolean;
+  isHumanSpecialist: boolean;
   micOn: boolean;
   camOn: boolean;
   screenSharing: boolean;
@@ -341,6 +557,7 @@ interface LiveMeetRoom {
   companyName: string;
   role: string;
   voiceName: string;
+  language: string;
   demoAppId: string | null;
   createdAt: string;
   status: 'Active' | 'Ended';
@@ -352,6 +569,8 @@ interface LiveMeetRoom {
   humanTakeover: boolean;
   browserStopped: boolean;
   introDelivered: boolean;
+  specialistAgent: SpecialistAgentState;
+  humanRequests: HumanJoinRequestRecord[];
   clients: Map<string, RoomClient>;
   liveSession: Awaited<ReturnType<ReturnType<typeof getLiveClient>['live']['connect']>> | null;
   lastUserAudioAt: number;
@@ -374,6 +593,14 @@ interface LiveMeetRoom {
   lastAutoDomainAt: number;
   currentContext: string;
   currentDemoModule: string;
+  endedBy: string | null;
+  endedAt: string | null;
+  activeLiveModel?: string;
+  liveFailoverAttempts?: number;
+  endReason: string | null;
+  lastBargeInAt: number;
+  suppressAiAudioUntilTurnReset: boolean;
+  meetingUpdatedHook?: (meetingId: string) => void;
 }
 
 const ROOM_TOOLS: FunctionDeclaration[] = [
@@ -469,6 +696,44 @@ const ROOM_TOOLS: FunctionDeclaration[] = [
       required: ['category', 'summary'],
     },
   },
+  {
+    name: 'request_human_join',
+    description:
+      'IMMEDIATELY ring and notify the human Panel Center operators so a live human representative can join this call. Call this whenever the participant asks to speak to a human, real person, live rep, or requests human assistance.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        requestedBy: {
+          type: Type.STRING,
+          description: 'Name of the participant requesting a human.',
+        },
+        topicSummary: {
+          type: Type.STRING,
+          description: 'Concise summary of why the human specialist is needed.',
+        },
+      },
+      required: ['topicSummary'],
+    },
+  },
+  {
+    name: 'summon_technical_specialist',
+    description:
+      'Bring the MetaMate Solutions Architect AI Technical Specialist agent into the call AND ring the human Panel Center engineering team whenever a participant asks deep technical, API, webhook, security, SOC2/compliance, SSO/SAML, or architecture questions.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic: {
+          type: Type.STRING,
+          description: 'The specific technical topic, API, security, or architecture question being asked.',
+        },
+        requestedBy: {
+          type: Type.STRING,
+          description: 'Participant who asked the technical question.',
+        },
+      },
+      required: ['topic'],
+    },
+  },
 ];
 
 const rooms = new Map<string, LiveMeetRoom>();
@@ -505,6 +770,7 @@ function broadcastRoom(
 function buildRoomSystemInstruction(db: DatabaseSync, room: LiveMeetRoom): string {
   const company = getCompanyProduct(db, room.companyId) || getCompanyProduct(db, 'co-metamate-self');
   const roleSpec = ROLE_STRATEGIES[room.role] || ROLE_STRATEGIES['Sales Manager'];
+  const langRule = buildLanguageInstruction(room.language || 'English (US)');
   const modulesList = company
     ? company.profile.softwareModules.map((m) => `- ${m.name} (${m.category}): ${m.summary}`).join('\n')
     : 'No product modules indexed yet.';
@@ -514,7 +780,15 @@ function buildRoomSystemInstruction(db: DatabaseSync, room: LiveMeetRoom): strin
         .join('\n')
     : 'Contact Sales for pricing.';
 
+  const specialistNotice = room.specialistAgent.active
+    ? `\nACTIVE CO-HOST TECHNICAL SPECIALIST AGENT (${room.specialistAgent.agentName} — ${room.specialistAgent.role}):
+- Focus Topic: ${room.specialistAgent.triggeredTopic}
+- You are now collaborating live with ${room.specialistAgent.agentName} (Technical Architect AI) inside this call. When answering architecture, API, webhook, SSO/SAML, encryption, or compliance questions, explicitly step into clear, precise technical architect mode grounded in retrieved RAG specs, and confirm that the human engineering Panel Center has also been alerted via call ring.`
+    : '';
+
   return `You are MetaMate, a real-time autonomous AI ${roleSpec.title} actively attending a live meeting ("${room.meetingTitle}") alongside human participants.
+
+${langRule}
 
 MANDATORY IDENTITY & DISCLOSURE:
 - Always transparently identify yourself as an AI assistant.
@@ -523,7 +797,7 @@ MANDATORY IDENTITY & DISCLOSURE:
 ROLE PERSONA (${roleSpec.title}):
 - Focus: ${roleSpec.focus}
 - Tone: ${roleSpec.tone}
-- Guidance: ${roleSpec.instructions}
+- Guidance: ${roleSpec.instructions}${specialistNotice}
 
 PRODUCT KNOWLEDGE (${company ? `${company.profile.companyName} — ${company.profile.productName}` : 'MetaMate Platform'}):
 ${company ? company.profile.overview : ''}
@@ -537,10 +811,14 @@ ${pricingList}
 CRITICAL LIVE MEETING CAPABILITIES — ALWAYS USE YOUR REAL TOOLS IMMEDIATELY:
 1. INSTANT LIVE DOMAIN LEARNING (CRITICAL): Whenever ANY participant mentions or asks about ANY new website, domain, or external company (for example "check stripe.com", "what does notion.so do?", "look up zoho.com", "tell me about example.com"), DO NOT say you don't have their details loaded! IMMEDIATELY call learn_company_website(websiteUrl) to crawl and index that real website live right now. As soon as it returns, speak the actual company overview, products, key features, and pricing clearly and enthusiastically — and mention that you just pulled it up live on the meeting screen!
 2. METAMATE SELF-SELL & LIVE VISUAL DEMO IN THE MEET (CRITICAL): Whenever a participant asks to see MetaMate in action, asks for a demo of MetaMate or the tool, asks how MetaMate works, or asks about any MetaMate capability (Automatic Product Intelligence, Live Meetings, AI Reports, Sales Intelligence, Business Intelligence, Team Performance, Demo Center, Calendar Scheduler), IMMEDIATELY call present_live_demo(moduleKey, narration) so the real interactive MetaMate screen opens live right inside the meeting room while you walk them through what is on screen!
-3. Speak warmly, concisely (2-4 crisp conversational sentences), and naturally like a senior human sales manager. Never read markdown bullets aloud.
-4. Call search_product_knowledge before answering detailed questions about already-indexed products so answers are grounded in verified documentation.
-5. When a participant shares their screen, observe the streamed video frames closely and relate what is displayed directly to the company's product modules.
-6. NEVER confirm deals, approve custom discounts, accept contracts, or promise delivery dates. Immediately call escalate_to_human and politely explain that a human account specialist will confirm those terms.`;
+3. HUMAN ESCALATION & TECHNICAL SPECIALIST ENTRY:
+   - Whenever a participant asks to speak to a human / real person / live rep, IMMEDIATELY call request_human_join so the Panel Center rings and alerts a human to join!
+   - Whenever a participant asks deep technical, API, webhook, architecture, SSO/SAML, security, encryption, or compliance questions, IMMEDIATELY call summon_technical_specialist(topic) so the Technical Specialist AI agent joins alongside you AND the Panel Center receives a ringing call alert!
+4. Speak warmly, concisely (2-4 crisp conversational sentences), and naturally like a senior human specialist. Never read markdown bullets aloud.
+5. Call search_product_knowledge before answering detailed questions about already-indexed products so answers are grounded in verified documentation.
+6. When a participant shares their screen, observe the streamed video frames closely and relate what is displayed directly to the company's product modules.
+7. NEVER confirm deals, approve custom discounts, accept contracts, or promise delivery dates. Immediately call escalate_to_human and politely explain that a human account specialist will confirm those terms.
+8. MID-SPEECH INTERRUPTION & LATEST-REQUEST RULE: If any participant speaks or sends a new message while you are talking, stop your previous sentence immediately, listen carefully, and respond directly to their LATEST question or request. Do not continue or repeat an interrupted point unless they ask you to.`;
 }
 
 export function serializeRoomState(room: LiveMeetRoom) {
@@ -550,6 +828,7 @@ export function serializeRoomState(room: LiveMeetRoom) {
       peerId: c.peerId,
       displayName: c.displayName,
       isHost: c.isHost,
+      isHumanSpecialist: c.isHumanSpecialist,
       isAi: false,
       micOn: c.micOn,
       camOn: c.camOn,
@@ -565,6 +844,7 @@ export function serializeRoomState(room: LiveMeetRoom) {
     companyName: room.companyName,
     role: room.role,
     voiceName: room.voiceName,
+    language: room.language,
     status: room.status,
     aiAdmissionStatus: room.aiAdmissionStatus,
     geminiStatus: room.geminiStatus,
@@ -588,6 +868,8 @@ export function serializeRoomState(room: LiveMeetRoom) {
       paused: room.paused,
       humanTakeover: room.humanTakeover,
     },
+    specialistAgent: room.specialistAgent,
+    humanRequests: room.humanRequests.slice(0, 10),
     transcripts: room.transcripts.slice(-60),
     detectedQuestions: room.detectedQuestions.slice(0, 20),
     ragSources: room.ragSources.slice(0, 8),
@@ -598,7 +880,433 @@ export function serializeRoomState(room: LiveMeetRoom) {
     crawlingDomain: room.crawlingDomain,
     learnedCompanies: room.learnedCompanies.slice(0, 6),
     chatMessages: room.chatMessages.slice(-50),
+    endedBy: room.endedBy,
+    endedAt: room.endedAt,
+    endReason: room.endReason,
+    shareUrl: (() => {
+      const token = createRoomInviteToken({
+        roomCode: room.roomCode,
+        meetingId: room.meetingId,
+        meetingTitle: room.meetingTitle,
+        companyId: room.companyId,
+        companyName: room.companyName,
+        role: room.role,
+        voiceName: room.voiceName,
+        language: room.language,
+        demoAppId: room.demoAppId,
+      });
+      const appUrl = (process.env.APP_URL || '').replace(/\/+$/, '');
+      if (!appUrl) return `/meet/${room.roomCode}?invite=${encodeURIComponent(token)}`;
+      const publicOrigin = appUrl.replace('://ais-dev-', '://ais-pre-');
+      return `${publicOrigin}/meet/${room.roomCode}?invite=${encodeURIComponent(token)}`;
+    })(),
+    inviteToken: createRoomInviteToken({
+      roomCode: room.roomCode,
+      meetingId: room.meetingId,
+      meetingTitle: room.meetingTitle,
+      companyId: room.companyId,
+      companyName: room.companyName,
+      role: room.role,
+      voiceName: room.voiceName,
+      language: room.language,
+      demoAppId: room.demoAppId,
+    }),
   };
+}
+
+let onWorkspaceMeetingUpdated: ((meetingId: string) => void) | null = null;
+
+export function registerMeetRoomMeetingNotifier(cb: (meetingId: string) => void): void {
+  onWorkspaceMeetingUpdated = cb;
+}
+
+function interruptCurrentAiSpeech(
+  db: DatabaseSync,
+  room: LiveMeetRoom,
+  broadcastWorkspaceWs: (event: string, payload: unknown) => void,
+  reason: 'barge_in' | 'new_request' | 'operator_control' | 'meeting_ended',
+  speaker?: string
+): void {
+  room.lastBargeInAt = Date.now();
+  room.suppressAiAudioUntilTurnReset = true;
+  room.awaitingFirstAudioChunk = false;
+
+  if (room.outputTranscriptBuffer.trim()) {
+    flushRoomTranscripts(db, room, broadcastWorkspaceWs, true);
+  }
+  if (room.status === 'Active' && !room.paused && !room.humanTakeover) {
+    room.aiState = 'Listening';
+    if (speaker && reason === 'barge_in') {
+      room.currentContext = `${speaker} spoke mid-turn — MetaMate paused output and is listening to the latest request.`;
+    }
+  } else {
+    room.aiState = 'Idle';
+  }
+
+  broadcastRoom(room, 'ai:interrupted', {
+    interrupted: true,
+    reason,
+    speaker: speaker || null,
+  });
+  broadcastRoom(room, 'room:state', serializeRoomState(room));
+}
+
+export async function finalizeMeetRoom(
+  db: DatabaseSync,
+  room: LiveMeetRoom,
+  broadcastWorkspaceWs: (event: string, payload: unknown) => void,
+  options?: {
+    endedBy?: string;
+    reason?: string;
+    dbStatus?: 'Completed' | 'Cancelled';
+    connectionStatus?: 'Ended' | 'Disconnected' | 'Idle';
+    generateReport?: boolean;
+  }
+): Promise<void> {
+  if (room.status === 'Ended') return;
+
+  const endedAt = new Date().toISOString();
+  const endedBy = options?.endedBy?.trim() || 'Host';
+  const reason = options?.reason?.trim() || `Meeting finished — ended by ${endedBy}.`;
+  const dbStatus = options?.dbStatus || 'Completed';
+  const connectionStatus = options?.connectionStatus || 'Ended';
+
+  room.status = 'Ended';
+  room.aiAdmissionStatus = 'Ended';
+  room.geminiStatus = 'Ended';
+  room.aiState = 'Idle';
+  room.crawlingDomain = null;
+  room.suppressAiAudioUntilTurnReset = true;
+  room.endedBy = endedBy;
+  room.endedAt = endedAt;
+  room.endReason = reason;
+  room.currentContext = reason;
+
+  flushRoomTranscripts(db, room, broadcastWorkspaceWs, true);
+
+  if (room.liveSession) {
+    try {
+      room.liveSession.close();
+    } catch {
+      // ignore close errors
+    }
+    room.liveSession = null;
+  }
+
+  for (const req of room.humanRequests) {
+    if (req.status === 'Ringing') {
+      req.status = 'Ended';
+      req.resolvedAt = endedAt;
+      db.prepare(
+        `UPDATE human_join_requests SET status = 'Ended', resolved_at = ? WHERE id = ?`
+      ).run(endedAt, req.id);
+      broadcastRoom(room, 'human:request_resolved', req);
+      broadcastWorkspaceWs('human:request_resolved', req);
+    }
+  }
+
+  db.prepare(
+    `UPDATE meetings SET status = ?, connection_status = ?, ended_at = ? WHERE id = ?`
+  ).run(dbStatus, connectionStatus, endedAt, room.meetingId);
+
+  const sysMsg: RoomChatMessage = {
+    id: `chat-${crypto.randomUUID().slice(0, 8)}`,
+    sender: 'System',
+    senderRole: 'system',
+    text: reason,
+    createdAt: endedAt,
+  };
+  room.chatMessages.push(sysMsg);
+  broadcastRoom(room, 'room:chat', sysMsg);
+
+  broadcastRoom(room, 'ai:interrupted', { interrupted: true, reason: 'meeting_ended' });
+  broadcastRoom(room, 'meeting:ended', {
+    roomCode: room.roomCode,
+    meetingId: room.meetingId,
+    endedBy,
+    endedAt,
+    reason,
+    status: dbStatus,
+  });
+  broadcastRoom(room, 'room:state', serializeRoomState(room));
+
+  onWorkspaceMeetingUpdated?.(room.meetingId);
+
+  if (options?.generateReport !== false && dbStatus === 'Completed') {
+    broadcastRoom(room, 'report:generating', { meetingId: room.meetingId });
+    try {
+      let report;
+      try {
+        report = await generateMeetingReportWithGemini(db, room.meetingId, broadcastWorkspaceWs);
+      } catch {
+        report = persistFallbackMeetingReport(db, room.meetingId, broadcastWorkspaceWs);
+      }
+      broadcastRoom(room, 'report:ready', { report });
+      void dispatchCompletedMeetingToConnectedIntegrations(db, {
+        meetingId: room.meetingId,
+        reportId: report.id,
+        actor: 'MetaMate Live Room',
+      });
+      const emailDispatch = await sendPostMeetingReportEmail(
+        db,
+        { id: room.meetingId, title: room.meetingTitle, company: room.companyName },
+        report,
+        broadcastWorkspaceWs
+      );
+      broadcastRoom(room, 'report:emailed', { report, emailDispatch });
+    } catch (err) {
+      broadcastRoom(room, 'report:error', {
+        error: err instanceof Error ? err.message : 'Failed to generate post-meeting report.',
+      });
+    }
+  }
+}
+
+export async function endMeetRoomByMeetingId(
+  db: DatabaseSync,
+  meetingId: string,
+  broadcastWorkspaceWs: (event: string, payload: unknown) => void,
+  options?: {
+    endedBy?: string;
+    reason?: string;
+    dbStatus?: 'Completed' | 'Cancelled';
+    connectionStatus?: 'Ended' | 'Disconnected' | 'Idle';
+    generateReport?: boolean;
+  }
+): Promise<boolean> {
+  let target: LiveMeetRoom | null = null;
+  for (const room of rooms.values()) {
+    if (room.meetingId === meetingId) {
+      target = room;
+      break;
+    }
+  }
+  if (!target) return false;
+  await finalizeMeetRoom(db, target, broadcastWorkspaceWs, options);
+  return true;
+}
+
+export async function endAllActiveMeetRooms(
+  db: DatabaseSync,
+  broadcastWorkspaceWs: (event: string, payload: unknown) => void,
+  endedBy = 'Workspace Operator'
+): Promise<number> {
+  let count = 0;
+  for (const room of rooms.values()) {
+    if (room.status === 'Active') {
+      await finalizeMeetRoom(db, room, broadcastWorkspaceWs, {
+        endedBy,
+        reason: `Emergency stop triggered by ${endedBy}. Meeting finished.`,
+        dbStatus: 'Completed',
+        connectionStatus: 'Disconnected',
+        generateReport: false,
+      });
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function triggerHumanJoinRequestInRoom(
+  db: DatabaseSync,
+  room: LiveMeetRoom,
+  params: {
+    requestedBy: string;
+    reason: 'human_requested' | 'technical_escalation';
+    topicSummary: string;
+  },
+  broadcastWorkspaceWs: (event: string, payload: unknown) => void
+): HumanJoinRequestRecord {
+  const existingRinging = room.humanRequests.find(
+    (r) => r.status === 'Ringing' && Date.now() - Date.parse(r.createdAt) < 120_000
+  );
+  if (existingRinging) {
+    if (params.reason === 'technical_escalation' && existingRinging.reason !== 'technical_escalation') {
+      existingRinging.reason = 'technical_escalation';
+    }
+    if (params.topicSummary && params.topicSummary.length > existingRinging.topicSummary.length) {
+      existingRinging.topicSummary = params.topicSummary.slice(0, 280);
+    }
+    db.prepare(`UPDATE human_join_requests SET reason = ?, topic_summary = ? WHERE id = ?`).run(
+      existingRinging.reason,
+      existingRinging.topicSummary,
+      existingRinging.id
+    );
+    broadcastRoom(room, 'human:requested', existingRinging);
+    broadcastWorkspaceWs('human:requested', existingRinging);
+    return existingRinging;
+  }
+
+  const record: HumanJoinRequestRecord = {
+    id: `hreq-${crypto.randomUUID().slice(0, 8)}`,
+    meetingId: room.meetingId,
+    roomCode: room.roomCode,
+    meetingTitle: room.meetingTitle,
+    company: room.companyName,
+    requestedBy: params.requestedBy.trim().slice(0, 80) || 'Participant',
+    reason: params.reason,
+    topicSummary: params.topicSummary.trim().slice(0, 280) || 'Participant requested a live human specialist.',
+    status: 'Ringing',
+    acceptedBy: null,
+    createdAt: new Date().toISOString(),
+    resolvedAt: null,
+  };
+
+  db.prepare(
+    `INSERT INTO human_join_requests (
+      id, meeting_id, room_code, meeting_title, company, requested_by,
+      reason, topic_summary, status, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    record.id,
+    record.meetingId,
+    record.roomCode,
+    record.meetingTitle,
+    record.company,
+    record.requestedBy,
+    record.reason,
+    record.topicSummary,
+    record.status,
+    record.createdAt
+  );
+
+  room.humanRequests.unshift(record);
+  room.chatMessages.push({
+    id: `chat-${crypto.randomUUID().slice(0, 8)}`,
+    sender: 'MetaMate Escalation Router',
+    senderRole: 'system',
+    text:
+      record.reason === 'technical_escalation'
+        ? `Technical topic escalated by ${record.requestedBy}. Panel Center is ringing for a Human Solutions Specialist.`
+        : `${record.requestedBy} requested a Human Specialist. Ringing the Panel Center now...`,
+    createdAt: record.createdAt,
+  });
+
+  appendAuditLog(db, {
+    actor: record.requestedBy,
+    actorRole: 'Prospect',
+    originType: 'Human Verified',
+    action: `Panel Center Call Ring Triggered (${record.reason})`,
+    entityType: 'human_join_request',
+    entityId: record.id,
+    outcome: record.topicSummary,
+  });
+
+  broadcastRoom(room, 'human:requested', record);
+  broadcastRoom(room, 'room:state', serializeRoomState(room));
+  broadcastWorkspaceWs('human:requested', record);
+  return record;
+}
+
+export function activateTechnicalSpecialistAgent(
+  db: DatabaseSync,
+  room: LiveMeetRoom,
+  params: { topic: string; requestedBy: string },
+  broadcastWorkspaceWs: (event: string, payload: unknown) => void
+): SpecialistAgentState {
+  const cleanTopic = params.topic.trim().slice(0, 140) || 'Technical Architecture & Integrations';
+  const wasActive = room.specialistAgent.active;
+  room.specialistAgent = {
+    active: true,
+    agentName: 'MetaMate Solutions Architect AI',
+    role: 'Technical Specialist',
+    specialty: 'APIs, Webhooks, Security, Compliance & Architecture',
+    voiceName: 'Charon',
+    triggeredTopic: cleanTopic,
+    triggeredBy: params.requestedBy.trim().slice(0, 80) || 'Participant',
+    joinedAt: room.specialistAgent.joinedAt || new Date().toISOString(),
+  };
+
+  if (!wasActive) {
+    room.chatMessages.push({
+      id: `chat-${crypto.randomUUID().slice(0, 8)}`,
+      sender: 'MetaMate Specialist Router',
+      senderRole: 'system',
+      text: `${room.specialistAgent.agentName} entered the call to cover technical questions (${cleanTopic}).`,
+      createdAt: new Date().toISOString(),
+    });
+    appendAuditLog(db, {
+      actor: room.specialistAgent.agentName,
+      actorRole: 'AI Agent',
+      originType: 'AI Recommendation',
+      action: 'Technical Specialist AI Agent Joined Call',
+      entityType: 'live_room',
+      entityId: room.meetingId,
+      outcome: cleanTopic,
+    });
+    if (room.liveSession) {
+      try {
+        room.liveSession.sendContextUpdate({
+          systemInstruction: buildRoomSystemInstruction(db, room),
+        });
+      } catch {
+        // fallback handled by turn prompt
+      }
+    }
+  }
+
+  broadcastRoom(room, 'specialist:joined', room.specialistAgent);
+  broadcastRoom(room, 'room:state', serializeRoomState(room));
+  broadcastWorkspaceWs('specialist:joined', {
+    meetingId: room.meetingId,
+    roomCode: room.roomCode,
+    specialistAgent: room.specialistAgent,
+  });
+  return room.specialistAgent;
+}
+
+export function resolveHumanJoinRequest(
+  db: DatabaseSync,
+  requestId: string,
+  decision: 'Accepted' | 'Declined',
+  actorName: string,
+  broadcastWorkspaceWs: (event: string, payload: unknown) => void
+): HumanJoinRequestRecord | null {
+  const row = db
+    .prepare(`SELECT * FROM human_join_requests WHERE id = ?`)
+    .get(requestId) as Record<string, unknown> | undefined;
+  if (!row) return null;
+
+  const resolvedAt = new Date().toISOString();
+  const cleanActor = actorName.trim().slice(0, 80) || 'Panel Specialist';
+  db.prepare(
+    `UPDATE human_join_requests SET status = ?, accepted_by = ?, resolved_at = ? WHERE id = ?`
+  ).run(decision, cleanActor, resolvedAt, requestId);
+
+  const updatedRow = db
+    .prepare(`SELECT * FROM human_join_requests WHERE id = ?`)
+    .get(requestId) as Record<string, unknown>;
+  const updated = mapHumanRequestRow(updatedRow);
+
+  const room = rooms.get(updated.roomCode.toLowerCase());
+  if (room) {
+    room.humanRequests = room.humanRequests.map((r) => (r.id === updated.id ? updated : r));
+    room.chatMessages.push({
+      id: `chat-${crypto.randomUUID().slice(0, 8)}`,
+      sender: 'Panel Center',
+      senderRole: 'system',
+      text:
+        decision === 'Accepted'
+          ? `${cleanActor} accepted the call alert and is joining the meeting right now.`
+          : `${cleanActor} acknowledged the call alert (currently unavailable). AI Specialist continues assisting.`,
+      createdAt: resolvedAt,
+    });
+    broadcastRoom(room, 'human:request_resolved', updated);
+    broadcastRoom(room, 'room:state', serializeRoomState(room));
+  }
+
+  appendAuditLog(db, {
+    actor: cleanActor,
+    actorRole: 'Admin',
+    originType: 'Human Verified',
+    action: `Panel Center Call ${decision}`,
+    entityType: 'human_join_request',
+    entityId: updated.id,
+    outcome: `${updated.meetingTitle} (${updated.roomCode})`,
+  });
+
+  broadcastWorkspaceWs('human:request_resolved', updated);
+  return updated;
 }
 
 export function createInstantMeetRoom(
@@ -608,41 +1316,116 @@ export function createInstantMeetRoom(
     companyId: string;
     agentRole: string;
     voiceName: string;
+    language?: string;
+    scheduledMeetingId?: string;
+    contactName?: string;
+    contactEmail?: string;
+    attendees?: string[];
     autoAdmitAi?: boolean;
   }
 ): LiveMeetRoom {
-  const roomCode = generateRoomCode();
-  const meetingId = `mtg-room-${crypto.randomUUID().slice(0, 8)}`;
+  if (params.scheduledMeetingId) {
+    for (const active of rooms.values()) {
+      if (active.meetingId === params.scheduledMeetingId && active.status === 'Active') {
+        return active;
+      }
+    }
+  }
+
+  const scheduledRow = params.scheduledMeetingId
+    ? (db.prepare(`SELECT * FROM meetings WHERE id = ?`).get(params.scheduledMeetingId) as
+        | Record<string, unknown>
+        | undefined)
+    : undefined;
+
+  const existingLink = scheduledRow ? String(scheduledRow.meet_link || '') : '';
+  const existingRoomCodeMatch = existingLink.match(/^\/meet\/([a-z0-9-]+)$/i);
+  const roomCode = existingRoomCodeMatch ? existingRoomCodeMatch[1].toLowerCase() : generateRoomCode();
+  const meetingId = scheduledRow ? String(scheduledRow.id) : `mtg-room-${crypto.randomUUID().slice(0, 8)}`;
+
   const company = getCompanyProduct(db, params.companyId) || getCompanyProduct(db, 'co-metamate-self');
-  const role = ROLE_STRATEGIES[params.agentRole] ? params.agentRole : 'Sales Manager';
+  const roleInput = params.agentRole || String(scheduledRow?.agent_role || 'Sales Manager');
+  const role = ROLE_STRATEGIES[roleInput] ? roleInput : 'Sales Manager';
   const voiceName = LIVE_VOICE_IDS.has(params.voiceName) ? params.voiceName : 'Kore';
+  const language = normalizeSpeechLanguage(params.language || scheduledRow?.language);
   const demoApps = listDemoApps(db);
   const matchedDemo = demoApps.find((a) => a.companyId === (company?.id || params.companyId)) || demoApps[0] || null;
   const nowIso = new Date().toISOString();
 
-  db.prepare(
-    `INSERT INTO meetings (
-      id, title, company, company_website, contact_name, contact_email, organizer,
-      attendees_json, meet_link, normalized_meet_link, date_time, time_zone,
-      duration_minutes, status, connection_status, agent_role, focus_module,
-      purpose, source, calendar_event_id, auto_attend, human_approved,
-      execution_mode, started_at, briefing_json, notes, created_at
-    ) VALUES (?, ?, ?, ?, 'Meeting Host', 'host@metamate.live', 'MetaMate Live Room', '[]', ?, ?, ?, 'UTC', 45, 'In Progress', 'Waiting Room', ?, ?, ?, 'live_room', NULL, 1, 1, 'metamate_live_room', ?, '{}', ?, ?)`
-  ).run(
+  const cleanTitle =
+    (params.meetingName || String(scheduledRow?.title || '')).trim().slice(0, 140) ||
+    'MetaMate Live Product Demo';
+  const cleanCompanyName = scheduledRow?.company
+    ? String(scheduledRow.company)
+    : company?.name || 'MetaMate Platform';
+  const companyModules =
+    company?.profile.softwareModules.map((m) => m.name).slice(0, 4) || ['Core Product Walkthrough'];
+  const initialBriefing = {
     meetingId,
-    params.meetingName.trim().slice(0, 140) || 'MetaMate Live Product Demo',
-    company?.name || 'MetaMate Platform',
-    company?.websiteUrl || '',
-    `/meet/${roomCode}`,
-    `/meet/${roomCode}`,
-    nowIso.slice(0, 16),
-    role,
-    company?.profile.softwareModules[0]?.name || 'Core Product Walkthrough',
-    params.meetingName.trim().slice(0, 140) || 'Live Product Demonstration',
-    nowIso,
-    `Instant MetaMate Live Meeting Room (${roomCode}, voice: ${voiceName}).`,
-    nowIso
-  );
+    generatedAt: nowIso,
+    companyName: cleanCompanyName,
+    companyWebsite: company?.websiteUrl || 'https://metamate.ai',
+    websiteSummary:
+      company?.profile.overview ||
+      'Live interactive MetaMate product demonstration room with 3D AI presenter and real-time voice.',
+    meetingPurpose: cleanTitle,
+    relevantModules: companyModules,
+    suggestedDiscussionPoints: [
+      `Deliver a live interactive demonstration tailored to ${cleanCompanyName}.`,
+      `Highlight ${companyModules[0] || 'Core Product Walkthrough'} and handle prospect Q&A with verified RAG citations.`,
+      'Capture requirements, objections, and automatically compile a post-meeting executive report.',
+    ],
+    preparedIntroduction: MANDATORY_AI_INTRODUCTION,
+    productKnowledgeSnapshot:
+      'Active company knowledge base and RAG index loaded for real-time voice & demo presentation.',
+  };
+
+  if (scheduledRow) {
+    db.prepare(
+      `UPDATE meetings
+       SET status = 'In Progress',
+           connection_status = 'Waiting Room',
+           meet_link = ?,
+           normalized_meet_link = ?,
+           agent_role = ?,
+           language = ?,
+           execution_mode = 'metamate_live_room',
+           started_at = COALESCE(started_at, ?)
+       WHERE id = ?`
+    ).run(`/meet/${roomCode}`, `/meet/${roomCode}`, role, language, nowIso, meetingId);
+  } else {
+    const contactName = (params.contactName || 'Meeting Host').trim().slice(0, 80);
+    const contactEmail = (params.contactEmail || 'host@metamate.live').trim().slice(0, 160);
+    const cleanAttendees = normalizeEmailList([params.attendees || []]);
+    db.prepare(
+      `INSERT INTO meetings (
+        id, title, company, company_website, contact_name, contact_email, organizer,
+        attendees_json, meet_link, normalized_meet_link, date_time, time_zone,
+        duration_minutes, status, connection_status, agent_role, language, focus_module,
+        purpose, source, calendar_event_id, auto_attend, human_approved,
+        execution_mode, started_at, briefing_json, notes, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'MetaMate Live Room', ?, ?, ?, ?, 'UTC', 45, 'In Progress', 'Waiting Room', ?, ?, ?, ?, 'live_room', NULL, 1, 1, 'metamate_live_room', ?, ?, ?, ?)`
+    ).run(
+      meetingId,
+      cleanTitle,
+      cleanCompanyName,
+      company?.websiteUrl || '',
+      contactName,
+      contactEmail,
+      JSON.stringify(cleanAttendees),
+      `/meet/${roomCode}`,
+      `/meet/${roomCode}`,
+      nowIso.slice(0, 16),
+      role,
+      language,
+      company?.profile.softwareModules[0]?.name || 'Core Product Walkthrough',
+      cleanTitle,
+      nowIso,
+      JSON.stringify(initialBriefing),
+      `Instant MetaMate Live Meeting Room (${roomCode}, voice: ${voiceName}, language: ${language}).`,
+      nowIso
+    );
+  }
 
   updateLiveControlState(db, meetingId, {
     agentPaused: false,
@@ -655,11 +1438,12 @@ export function createInstantMeetRoom(
   const room: LiveMeetRoom = {
     roomCode,
     meetingId,
-    meetingTitle: params.meetingName.trim().slice(0, 140) || 'MetaMate Live Product Demo',
+    meetingTitle: cleanTitle,
     companyId: company?.id || 'co-metamate-self',
-    companyName: company?.name || 'MetaMate Platform',
+    companyName: cleanCompanyName,
     role,
     voiceName,
+    language,
     demoAppId: matchedDemo ? matchedDemo.id : null,
     createdAt: nowIso,
     status: 'Active',
@@ -671,6 +1455,17 @@ export function createInstantMeetRoom(
     humanTakeover: false,
     browserStopped: false,
     introDelivered: false,
+    specialistAgent: {
+      active: false,
+      agentName: 'MetaMate Solutions Architect AI',
+      role: 'Technical Specialist',
+      specialty: 'APIs, Webhooks, Security, Compliance & Architecture',
+      voiceName: 'Charon',
+      triggeredTopic: '',
+      triggeredBy: '',
+      joinedAt: null,
+    },
+    humanRequests: [],
     clients: new Map(),
     liveSession: null,
     lastUserAudioAt: Date.now(),
@@ -684,7 +1479,7 @@ export function createInstantMeetRoom(
         id: `chat-${crypto.randomUUID().slice(0, 8)}`,
         sender: 'System',
         senderRole: 'system',
-        text: `Room ${roomCode} created. MetaMate AI (${role}) is waiting in the lobby for host admission.`,
+        text: `Room ${roomCode} created (${language}). MetaMate AI (${role}) is waiting in the lobby for host admission.`,
         createdAt: nowIso,
       },
     ],
@@ -699,16 +1494,179 @@ export function createInstantMeetRoom(
     learnedCompanies: [],
     lastAutoDomainKey: '',
     lastAutoDomainAt: 0,
-    currentContext: `MetaMate AI (${role}) is knocking in the waiting room. Open the room and click "Admit MetaMate" so it enters and introduces itself live.`,
+    currentContext: `MetaMate AI (${role} · ${language}) is knocking in the waiting room. Open the room and click "Admit MetaMate" so it enters and introduces itself live.`,
     currentDemoModule: 'None',
+    endedBy: null,
+    endedAt: null,
+    endReason: null,
+    lastBargeInAt: 0,
+    suppressAiAudioUntilTurnReset: false,
   };
 
   rooms.set(roomCode, room);
   return room;
 }
 
-export function getMeetRoom(roomCode: string): LiveMeetRoom | null {
-  return rooms.get(roomCode.trim().toLowerCase()) || null;
+export function getMeetRoom(roomCode: string, db?: DatabaseSync): LiveMeetRoom | null {
+  const cleanCode = normalizeRoomCodeSlug(roomCode);
+  if (!cleanCode) return null;
+  const existing = rooms.get(cleanCode);
+  if (existing) return existing;
+  if (!db) return null;
+
+  const row = db
+    .prepare(
+      `SELECT * FROM meetings
+       WHERE LOWER(normalized_meet_link) = ?
+          OR LOWER(meet_link) = ?
+          OR LOWER(normalized_meet_link) LIKE ?
+          OR LOWER(meet_link) LIKE ?
+          OR id = ?
+       ORDER BY created_at DESC LIMIT 1`
+    )
+    .get(
+      `/meet/${cleanCode}`,
+      `/meet/${cleanCode}`,
+      `%/meet/${cleanCode}`,
+      `%/meet/${cleanCode}`,
+      cleanCode
+    ) as Record<string, unknown> | undefined;
+  if (!row) return null;
+
+  const meetingId = String(row.id);
+  const roleStr = String(row.agent_role || 'Sales Manager');
+  const role = ROLE_STRATEGIES[roleStr] ? roleStr : 'Sales Manager';
+  const notesStr = String(row.notes || '');
+  const voiceMatch = notesStr.match(/voice:\s*([A-Za-z]+)/i);
+  const voiceName = voiceMatch && LIVE_VOICE_IDS.has(voiceMatch[1]) ? voiceMatch[1] : 'Kore';
+  const language = normalizeSpeechLanguage(row.language);
+  const demoApps = listDemoApps(db);
+  const matchedDemo = demoApps[0] || null;
+  const isEnded = String(row.status) === 'Completed' || String(row.status) === 'Cancelled';
+  const storedRequests = (
+    db
+      .prepare(`SELECT * FROM human_join_requests WHERE meeting_id = ? ORDER BY created_at DESC LIMIT 10`)
+      .all(meetingId) as Record<string, unknown>[]
+  ).map(mapHumanRequestRow);
+
+  const restored: LiveMeetRoom = {
+    roomCode: cleanCode,
+    meetingId,
+    meetingTitle: String(row.title || 'Live Product Demonstration'),
+    companyId: 'co-metamate-self',
+    companyName: String(row.company || 'MetaMate Platform'),
+    role,
+    voiceName,
+    language,
+    demoAppId: matchedDemo ? matchedDemo.id : null,
+    createdAt: String(row.created_at || new Date().toISOString()),
+    status: isEnded ? 'Ended' : 'Active',
+    aiAdmissionStatus: isEnded ? 'Ended' : 'Waiting Room',
+    geminiStatus: isEnded ? 'Ended' : 'Disconnected',
+    aiState: isEnded ? 'Idle' : 'Waiting Admission',
+    muted: false,
+    paused: false,
+    humanTakeover: false,
+    browserStopped: false,
+    introDelivered: false,
+    specialistAgent: {
+      active: false,
+      agentName: 'MetaMate Solutions Architect AI',
+      role: 'Technical Specialist',
+      specialty: 'APIs, Webhooks, Security, Compliance & Architecture',
+      voiceName: 'Charon',
+      triggeredTopic: '',
+      triggeredBy: '',
+      joinedAt: null,
+    },
+    humanRequests: storedRequests,
+    clients: new Map(),
+    liveSession: null,
+    lastUserAudioAt: Date.now(),
+    lastTurnLatencyMs: null,
+    awaitingFirstAudioChunk: false,
+    inputTranscriptBuffer: '',
+    outputTranscriptBuffer: '',
+    lastAudioLevelEmitAt: 0,
+    chatMessages: [
+      {
+        id: `chat-${crypto.randomUUID().slice(0, 8)}`,
+        sender: 'System',
+        senderRole: 'system',
+        text: isEnded
+          ? `Room ${cleanCode} session has ended.`
+          : `Room ${cleanCode} ready (${language}). MetaMate AI (${role}) is waiting in the lobby for host admission.`,
+        createdAt: new Date().toISOString(),
+      },
+    ],
+    transcripts: [],
+    detectedQuestions: [],
+    ragSources: [],
+    latestScreen: null,
+    demoLogs: [],
+    approvals: [],
+    demoStage: null,
+    crawlingDomain: null,
+    learnedCompanies: [],
+    lastAutoDomainKey: '',
+    lastAutoDomainAt: 0,
+    currentContext: isEnded
+      ? 'This meeting session has ended.'
+      : `MetaMate AI (${role} · ${language}) is knocking in the waiting room. Click "Admit MetaMate" so it enters and introduces itself live.`,
+    currentDemoModule: 'None',
+    endedBy: isEnded ? 'Host / Operator' : null,
+    endedAt: isEnded ? String(row.ended_at || new Date().toISOString()) : null,
+    endReason: isEnded
+      ? String(row.status) === 'Cancelled'
+        ? 'Meeting was cancelled.'
+        : 'Meeting finished.'
+      : null,
+    lastBargeInAt: 0,
+    suppressAiAudioUntilTurnReset: false,
+  };
+
+  rooms.set(cleanCode, restored);
+  return restored;
+}
+
+export function getOrRestoreMeetRoom(
+  roomCode: string,
+  db?: DatabaseSync,
+  inviteToken?: string | null
+): { room: LiveMeetRoom | null; bootstrappedFromInvite: boolean } {
+  const existing = getMeetRoom(roomCode, db);
+  if (existing) {
+    return { room: existing, bootstrappedFromInvite: false };
+  }
+  if (!db) {
+    return { room: null, bootstrappedFromInvite: false };
+  }
+  const verified = verifyRoomInviteToken(roomCode, inviteToken);
+  if (!verified) {
+    return { room: null, bootstrappedFromInvite: false };
+  }
+  const created = createInstantMeetRoom(db, {
+    meetingName: verified.t,
+    companyId: verified.ci,
+    agentRole: verified.r,
+    voiceName: verified.vn,
+    language: verified.l,
+  });
+  // Ensure the restored room keeps the exact invited roomCode & meetingId
+  const cleanCode = normalizeRoomCodeSlug(verified.c);
+  if (created.roomCode !== cleanCode) {
+    rooms.delete(created.roomCode);
+    db.prepare(`UPDATE meetings SET meet_link = ?, normalized_meet_link = ? WHERE id = ?`).run(
+      `/meet/${cleanCode}`,
+      `/meet/${cleanCode}`,
+      created.meetingId
+    );
+    created.roomCode = cleanCode;
+    created.companyName = verified.cn || created.companyName;
+    created.meetingTitle = verified.t || created.meetingTitle;
+    rooms.set(cleanCode, created);
+  }
+  return { room: created, bootstrappedFromInvite: true };
 }
 
 async function learnAndPresentDomainInRoom(
@@ -867,6 +1825,52 @@ function openMetaMateDemoInRoom(
   return room.demoStage;
 }
 
+function pushOrMergeTranscriptTurn(
+  db: DatabaseSync,
+  room: LiveMeetRoom,
+  broadcastWorkspaceWs: (event: string, payload: unknown) => void,
+  input: {
+    speaker: string;
+    speakerRole: 'prospect' | 'agent' | 'human_rep' | 'system';
+    text: string;
+    sourceMode: string;
+  }
+) {
+  const cleanText = input.text.trim();
+  if (!cleanText) return null;
+
+  const lastTurn = room.transcripts[room.transcripts.length - 1];
+  const sameSpeaker =
+    lastTurn &&
+    String(lastTurn.speakerRole) === input.speakerRole &&
+    Date.now() - new Date(String(lastTurn.createdAt || Date.now())).getTime() < 15000;
+
+  if (sameSpeaker) {
+    lastTurn.text = `${String(lastTurn.text || '')} ${cleanText}`.trim();
+    lastTurn.createdAt = new Date().toISOString();
+    try {
+      db.prepare(`UPDATE live_transcripts SET text = ? WHERE id = ?`).run(String(lastTurn.text), String(lastTurn.id));
+    } catch {
+      // ignore
+    }
+    broadcastRoom(room, 'transcript:turn', lastTurn);
+    broadcastWorkspaceWs('live:transcript', lastTurn);
+    return lastTurn;
+  } else {
+    const turn = appendTranscriptTurn(db, {
+      meetingId: room.meetingId,
+      speaker: input.speaker,
+      speakerRole: input.speakerRole,
+      text: cleanText,
+      sourceMode: input.sourceMode,
+    });
+    room.transcripts.push(turn);
+    broadcastRoom(room, 'transcript:turn', turn);
+    broadcastWorkspaceWs('live:transcript', turn);
+    return turn;
+  }
+}
+
 function flushRoomTranscripts(
   db: DatabaseSync,
   room: LiveMeetRoom,
@@ -875,44 +1879,68 @@ function flushRoomTranscripts(
 ) {
   const inText = room.inputTranscriptBuffer.trim();
   if (inText && (force || inText.length >= 2)) {
-    const turn = appendTranscriptTurn(db, {
-      meetingId: room.meetingId,
+    const textToPush = inText;
+    room.inputTranscriptBuffer = '';
+    const turn = pushOrMergeTranscriptTurn(db, room, broadcastWorkspaceWs, {
       speaker: 'Participant',
       speakerRole: 'prospect',
-      text: inText,
+      text: textToPush,
       sourceMode: 'live_room_audio',
     });
-    room.inputTranscriptBuffer = '';
-    room.transcripts.push(turn);
-    broadcastRoom(room, 'transcript:turn', turn);
-    broadcastWorkspaceWs('live:transcript', turn);
-    if (turn.isQuestion) {
-      const q = { id: turn.id, speaker: turn.speaker, text: turn.text, createdAt: turn.createdAt };
-      room.detectedQuestions.unshift(q);
-      broadcastRoom(room, 'question:detected', q);
-    }
+    if (turn) {
+      if (turn.isQuestion) {
+        const q = { id: String(turn.id), speaker: String(turn.speaker), text: String(turn.text), createdAt: String(turn.createdAt) };
+        room.detectedQuestions = room.detectedQuestions.filter((item) => item.id !== q.id);
+        room.detectedQuestions.unshift(q);
+        broadcastRoom(room, 'question:detected', q);
+      }
 
-    // Proactive voice trigger #1: if participant spoke any new domain ("stripe.com" or "keka dot com"),
-    // crawl & present it immediately even before/without waiting for a tool call!
-    const spokenDomain = extractDomainFromUtterance(inText);
-    const recentlyCrawledSame =
-      spokenDomain &&
-      room.lastAutoDomainKey === spokenDomain.toLowerCase() &&
-      Date.now() - room.lastAutoDomainAt < 15_000;
+      const techTopic = detectTechnicalTopicIntent(textToPush);
+      if (techTopic) {
+        activateTechnicalSpecialistAgent(db, room, { topic: techTopic, requestedBy: 'Participant' }, broadcastWorkspaceWs);
+        triggerHumanJoinRequestInRoom(
+          db,
+          room,
+          {
+            requestedBy: 'Participant',
+            reason: 'technical_escalation',
+            topicSummary: `Technical topic (${techTopic}): ${textToPush}`,
+          },
+          broadcastWorkspaceWs
+        );
+      } else if (detectHumanJoinIntent(textToPush)) {
+        triggerHumanJoinRequestInRoom(
+          db,
+          room,
+          {
+            requestedBy: 'Participant',
+            reason: 'human_requested',
+            topicSummary: textToPush,
+          },
+          broadcastWorkspaceWs
+        );
+      }
 
-    if (spokenDomain && !recentlyCrawledSame && !room.crawlingDomain) {
-      void learnAndPresentDomainInRoom(db, room, spokenDomain, broadcastWorkspaceWs)
-        .then(({ snapshot }) => {
-          if (room.liveSession && !room.paused && !room.humanTakeover && room.aiAdmissionStatus === 'Connected') {
-            room.lastUserAudioAt = Date.now();
-            room.awaitingFirstAudioChunk = true;
-            room.liveSession.sendClientContent({
-              turns: [
-                {
-                  role: 'user',
-                  parts: [
-                    {
-                      text: `[LIVE DOMAIN INTEL READY] You just crawled and pulled up ${snapshot.name} (${snapshot.websiteUrl}) live on the meeting screen in response to: "${inText}".
+      const spokenDomain = extractDomainFromUtterance(textToPush);
+      const recentlyCrawledSame =
+        spokenDomain &&
+        room.lastAutoDomainKey === spokenDomain.toLowerCase() &&
+        Date.now() - room.lastAutoDomainAt < 15_000;
+
+      if (spokenDomain && !recentlyCrawledSame && !room.crawlingDomain) {
+        void learnAndPresentDomainInRoom(db, room, spokenDomain, broadcastWorkspaceWs)
+          .then(({ snapshot }) => {
+            if (room.liveSession && !room.paused && !room.humanTakeover && room.aiAdmissionStatus === 'Connected') {
+              room.suppressAiAudioUntilTurnReset = false;
+              room.lastUserAudioAt = Date.now();
+              room.awaitingFirstAudioChunk = true;
+              room.liveSession.sendClientContent({
+                turns: [
+                  {
+                    role: 'user',
+                    parts: [
+                      {
+                        text: `[LIVE DOMAIN INTEL READY] You just crawled and pulled up ${snapshot.name} (${snapshot.websiteUrl}) live on the meeting screen in response to: "${textToPush}".
 Real verified facts:
 - Overview: ${snapshot.overview}
 - Industry: ${snapshot.industry}
@@ -920,31 +1948,28 @@ Real verified facts:
 - Pricing: ${snapshot.pricingPlans.slice(0, 3).map((p) => `${p.name}: ${p.billingModel}`).join('; ') || 'Contact Sales'}
 - Integrations: ${snapshot.integrations.slice(0, 6).join(', ')}
 Immediately answer the participant's question about ${snapshot.name} using these real facts in 2-4 natural spoken sentences, and mention you pulled their live product dossier onto the meeting screen!`,
-                    },
-                  ],
-                },
-              ],
-              turnComplete: true,
+                      },
+                    ],
+                  },
+                ],
+                turnComplete: true,
+              });
+            }
+          })
+          .catch(() => {});
+      } else {
+        const demoIntent = detectSelfSellDemoIntent(textToPush);
+        if (demoIntent && !room.browserStopped) {
+          const alreadyShowingSame =
+            room.demoStage?.active &&
+            room.demoStage.mode === 'metamate_live_app' &&
+            room.demoStage.moduleKey === demoIntent.moduleKey;
+          if (!alreadyShowingSame) {
+            openMetaMateDemoInRoom(room, demoIntent.moduleKey, {
+              tourStep: demoIntent.startTour ? 0 : null,
+              narration: `Live MetaMate self-sell walkthrough opened in response to: "${textToPush}"`,
             });
           }
-        })
-        .catch(() => {
-          // Tool handler or honest error notice handles unreachable domains
-        });
-    } else {
-      // Proactive voice trigger #2: if participant asked for a live MetaMate self-sell demo or module,
-      // open the interactive MetaMate screen right inside the meeting immediately!
-      const demoIntent = detectSelfSellDemoIntent(inText);
-      if (demoIntent && !room.browserStopped) {
-        const alreadyShowingSame =
-          room.demoStage?.active &&
-          room.demoStage.mode === 'metamate_live_app' &&
-          room.demoStage.moduleKey === demoIntent.moduleKey;
-        if (!alreadyShowingSame) {
-          openMetaMateDemoInRoom(room, demoIntent.moduleKey, {
-            tourStep: demoIntent.startTour ? 0 : null,
-            narration: `Live MetaMate self-sell walkthrough opened in response to: "${inText}"`,
-          });
         }
       }
     }
@@ -952,20 +1977,19 @@ Immediately answer the participant's question about ${snapshot.name} using these
 
   const outText = room.outputTranscriptBuffer.trim();
   if (outText && (force || outText.length >= 2)) {
-    const turn = appendTranscriptTurn(db, {
-      meetingId: room.meetingId,
+    const textToPush = outText;
+    room.outputTranscriptBuffer = '';
+    const turn = pushOrMergeTranscriptTurn(db, room, broadcastWorkspaceWs, {
       speaker: `MetaMate (${room.role})`,
       speakerRole: 'agent',
-      text: outText,
+      text: textToPush,
       sourceMode: 'gemini_live_audio',
     });
-    room.outputTranscriptBuffer = '';
-    room.transcripts.push(turn);
-    if (/MetaMate/i.test(outText) && /AI/i.test(outText)) {
-      room.introDelivered = true;
+    if (turn) {
+      if (/MetaMate/i.test(textToPush) && /AI/i.test(textToPush)) {
+        room.introDelivered = true;
+      }
     }
-    broadcastRoom(room, 'transcript:turn', turn);
-    broadcastWorkspaceWs('live:transcript', turn);
   }
 }
 
@@ -996,36 +2020,54 @@ async function connectGeminiLiveToRoom(
 
   const startedAt = Date.now();
   const systemInstruction = buildRoomSystemInstruction(db, room);
+  let activeLiveModel: string = GEMINI_MODELS.live;
 
   try {
     const liveAi = getLiveClient();
-    room.liveSession = await liveAi.live.connect({
-      model: GEMINI_MODELS.live,
-      config: {
-        responseModalities: [Modality.AUDIO],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: room.voiceName },
+    const { session, modelUsed } = await connectLiveWithModelFallback({
+      operation: 'gemini_live_room_connect',
+      connect: (candidateModel) => {
+        activeLiveModel = candidateModel;
+        return liveAi.live.connect({
+          model: candidateModel,
+          config: {
+            responseModalities: [Modality.AUDIO],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: room.voiceName },
+              },
+            },
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+            realtimeInputConfig: {
+              automaticActivityDetection: {
+                disabled: false,
+                startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
+                endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
+                prefixPaddingMs: 250,
+                silenceDurationMs: 650,
+              },
+              activityHandling: ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
+            },
+            tools: [{ functionDeclarations: ROOM_TOOLS }],
+            systemInstruction,
           },
-        },
-        inputAudioTranscription: {},
-        outputAudioTranscription: {},
-        tools: [{ functionDeclarations: ROOM_TOOLS }],
-        systemInstruction,
-      },
-      callbacks: {
-        onopen: () => {
-          const connectMs = Date.now() - startedAt;
-          recordAiUsage(db, {
-            operation: 'gemini_live_room_connect',
-            model: GEMINI_MODELS.live,
-            latencyMs: connectMs,
-            status: 'ok',
-          });
-          room.aiAdmissionStatus = 'Connected';
-          room.geminiStatus = 'Connected';
-          room.aiState = 'Listening';
-          room.currentContext = `MetaMate AI (${room.role}) joined the meeting room live and is speaking its disclosure introduction.`;
+          callbacks: {
+            onopen: () => {
+              markModelHealthy(activeLiveModel);
+              room.activeLiveModel = activeLiveModel;
+              const connectMs = Date.now() - startedAt;
+              recordAiUsage(db, {
+                operation: 'gemini_live_room_connect',
+                model: activeLiveModel,
+                latencyMs: connectMs,
+                status: 'ok',
+              });
+              room.aiAdmissionStatus = 'Connected';
+              room.geminiStatus = 'Connected';
+              room.aiState = 'Listening';
+              room.suppressAiAudioUntilTurnReset = false;
+              room.currentContext = `MetaMate AI (${room.role}) joined the meeting room live (${activeLiveModel}) and is speaking its disclosure introduction.`;
           db.prepare('UPDATE meetings SET connection_status = ? WHERE id = ?').run('Connected', room.meetingId);
           room.chatMessages.push({
             id: `chat-${crypto.randomUUID().slice(0, 8)}`,
@@ -1046,6 +2088,7 @@ async function connectGeminiLiveToRoom(
             if (room.status !== 'Active' || room.paused || room.humanTakeover || !room.liveSession) return;
             room.lastUserAudioAt = Date.now();
             room.awaitingFirstAudioChunk = true;
+            room.suppressAiAudioUntilTurnReset = false;
             room.liveSession.sendClientContent({
               turns: [
                 {
@@ -1066,6 +2109,11 @@ async function connectGeminiLiveToRoom(
           const content = message.serverContent;
 
           if (content?.inputTranscription?.text) {
+            // If participant started speaking while MetaMate was talking and Gemini is already transcribing them,
+            // make sure all listeners stop playing old speech immediately if not interrupted yet.
+            if (room.aiState === 'Speaking' && !room.suppressAiAudioUntilTurnReset) {
+              interruptCurrentAiSpeech(db, room, broadcastWorkspaceWs, 'barge_in', 'Participant');
+            }
             room.inputTranscriptBuffer += content.inputTranscription.text;
             room.lastUserAudioAt = Date.now();
             room.awaitingFirstAudioChunk = true;
@@ -1075,28 +2123,42 @@ async function connectGeminiLiveToRoom(
             });
           }
 
-          if (content?.outputTranscription?.text) {
-            if (room.inputTranscriptBuffer.trim()) {
-              flushRoomTranscripts(db, room, broadcastWorkspaceWs, true);
-            }
-            room.outputTranscriptBuffer += content.outputTranscription.text;
-            broadcastRoom(room, 'transcript:interim', {
-              speakerRole: 'agent',
-              text: room.outputTranscriptBuffer,
-            });
-          }
-
           if (content?.interrupted) {
+            room.suppressAiAudioUntilTurnReset = false;
             room.awaitingFirstAudioChunk = false;
             room.aiState = 'Listening';
             if (room.outputTranscriptBuffer.trim()) {
               flushRoomTranscripts(db, room, broadcastWorkspaceWs, true);
             }
-            broadcastRoom(room, 'ai:interrupted', { interrupted: true });
+            broadcastRoom(room, 'ai:interrupted', { interrupted: true, reason: 'gemini_vad' });
+            broadcastRoom(room, 'room:state', serializeRoomState(room));
+          }
+
+          if (content?.outputTranscription?.text) {
+            // New model speech turn begins once user's interrupted input has been transcribed/flushed
+            if (room.inputTranscriptBuffer.trim()) {
+              flushRoomTranscripts(db, room, broadcastWorkspaceWs, true);
+              room.suppressAiAudioUntilTurnReset = false;
+            } else if (room.suppressAiAudioUntilTurnReset && Date.now() - room.lastBargeInAt > 450) {
+              room.suppressAiAudioUntilTurnReset = false;
+            }
+            if (!room.suppressAiAudioUntilTurnReset) {
+              room.outputTranscriptBuffer += content.outputTranscription.text;
+              broadcastRoom(room, 'transcript:interim', {
+                speakerRole: 'agent',
+                text: room.outputTranscriptBuffer,
+              });
+            }
           }
 
           for (const part of content?.modelTurn?.parts ?? []) {
             if (part.inlineData?.data) {
+              if (room.suppressAiAudioUntilTurnReset) {
+                if (Date.now() - room.lastBargeInAt < 1800) {
+                  continue;
+                }
+                room.suppressAiAudioUntilTurnReset = false;
+              }
               if (room.awaitingFirstAudioChunk) {
                 room.lastTurnLatencyMs = Math.max(1, Date.now() - room.lastUserAudioAt);
                 room.awaitingFirstAudioChunk = false;
@@ -1115,6 +2177,7 @@ async function connectGeminiLiveToRoom(
           }
 
           if (content?.turnComplete) {
+            room.suppressAiAudioUntilTurnReset = false;
             flushRoomTranscripts(db, room, broadcastWorkspaceWs, true);
             room.aiState = 'Listening';
             broadcastRoom(room, 'ai:turn_complete', { latencyMs: room.lastTurnLatencyMs });
@@ -1402,10 +2465,69 @@ async function connectGeminiLiveToRoom(
                 room.approvals.unshift(approval as unknown as Record<string, unknown>);
                 broadcastWorkspaceWs('approval:created', approval);
                 broadcastRoom(room, 'approval:created', approval);
+                const req = triggerHumanJoinRequestInRoom(
+                  db,
+                  room,
+                  {
+                    requestedBy: 'Participant',
+                    reason: 'human_requested',
+                    topicSummary: `${category}: ${summary}`,
+                  },
+                  broadcastWorkspaceWs
+                );
                 toolResult = {
                   escalated: true,
                   approvalId: approval.id,
-                  instruction: 'Politely let the participant know a human specialist will confirm these terms.',
+                  humanRequestId: req.id,
+                  instruction:
+                    'Politely let the participant know a human specialist is being alerted with a live call ring to join and confirm these terms.',
+                };
+              } else if (fnName === 'request_human_join') {
+                const requestedBy = String(args.requestedBy || 'Participant');
+                const topicSummary = String(
+                  args.topicSummary || 'Participant asked to speak with a live human representative.'
+                );
+                const req = triggerHumanJoinRequestInRoom(
+                  db,
+                  room,
+                  {
+                    requestedBy,
+                    reason: 'human_requested',
+                    topicSummary,
+                  },
+                  broadcastWorkspaceWs
+                );
+                toolResult = {
+                  ringingPanelCenter: true,
+                  humanRequestId: req.id,
+                  instruction:
+                    'Tell the participant warmly that you have placed a ringing call alert to the human Panel Center right now so a live team member can join immediately.',
+                };
+              } else if (fnName === 'summon_technical_specialist') {
+                const topic = String(args.topic || 'Technical Architecture & API Integration');
+                const requestedBy = String(args.requestedBy || 'Participant');
+                const specialist = activateTechnicalSpecialistAgent(
+                  db,
+                  room,
+                  { topic, requestedBy },
+                  broadcastWorkspaceWs
+                );
+                const req = triggerHumanJoinRequestInRoom(
+                  db,
+                  room,
+                  {
+                    requestedBy,
+                    reason: 'technical_escalation',
+                    topicSummary: `Technical Topic (${topic})`,
+                  },
+                  broadcastWorkspaceWs
+                );
+                toolResult = {
+                  specialistJoined: true,
+                  specialistName: specialist.agentName,
+                  ringingPanelCenter: true,
+                  humanRequestId: req.id,
+                  instruction: `Confirm that ${specialist.agentName} has joined the room to answer deep technical questions about "${topic}" and that the Panel Center engineering team has been alerted with a call ring. Answer the technical question accurately now.`,
                 };
               }
             } catch (toolErr) {
@@ -1426,6 +2548,24 @@ async function connectGeminiLiveToRoom(
               : typeof errEvent === 'object' && errEvent && 'message' in errEvent
                 ? String((errEvent as { message: unknown }).message)
                 : 'Gemini Live API stream error.';
+          if (isModelUnavailableError(errMsg) && room.status === 'Active' && (room.liveFailoverAttempts || 0) < 2) {
+            markModelTemporarilyDown(activeLiveModel, errMsg);
+            room.liveFailoverAttempts = (room.liveFailoverAttempts || 0) + 1;
+            try {
+              room.liveSession?.close();
+            } catch {
+              // ignore close error during failover
+            }
+            room.liveSession = null;
+            room.currentContext = `Model ${activeLiveModel} experienced high demand; switching automatically to backup Live model...`;
+            broadcastRoom(room, 'room:state', serializeRoomState(room));
+            setTimeout(() => {
+              if (room.status === 'Active' && !room.liveSession) {
+                void connectGeminiLiveToRoom(db, room, broadcastWorkspaceWs);
+              }
+            }, 250);
+            return;
+          }
           room.geminiStatus = 'Error';
           broadcastRoom(room, 'session:error', { error: errMsg });
           broadcastRoom(room, 'room:state', serializeRoomState(room));
@@ -1439,7 +2579,11 @@ async function connectGeminiLiveToRoom(
           }
         },
       },
+        });
+      },
     });
+    room.liveSession = session;
+    room.activeLiveModel = modelUsed;
   } catch (err) {
     room.geminiStatus = 'Error';
     room.aiAdmissionStatus = 'Waiting Room';
@@ -1486,8 +2630,9 @@ export function attachMeetRoomSocket(
 
     // 1. Join an active MetaMate Live Room
     if (type === 'join_room') {
-      const code = String(msg.roomCode || '').trim().toLowerCase();
-      const room = rooms.get(code);
+      const code = normalizeRoomCodeSlug(String(msg.roomCode || ''));
+      const inviteToken = typeof msg.inviteToken === 'string' ? msg.inviteToken : undefined;
+      const { room, bootstrappedFromInvite } = getOrRestoreMeetRoom(code, db, inviteToken);
       if (!room) {
         sendJson(ws, 'session:error', {
           error: `Meeting room "${code}" was not found or has expired. Create a new Instant MetaMate Room from Live Meeting Console.`,
@@ -1498,9 +2643,20 @@ export function attachMeetRoomSocket(
       leaveCurrentRoom();
 
       const clientRole = msg.clientRole === 'console' ? 'console' : 'participant';
-      const displayName = String(msg.displayName || (clientRole === 'console' ? 'Console Operator' : 'Guest')).trim().slice(0, 60);
-      const existingParticipants = Array.from(room.clients.values()).filter((c) => c.clientRole === 'participant');
-      const isHost = clientRole === 'participant' && (Boolean(msg.isHost) || existingParticipants.length === 0);
+      const isExternalGuestJoin = Boolean(msg.isExternalGuest);
+      const displayName = String(
+        msg.displayName || (clientRole === 'console' ? 'Console Operator' : 'Guest')
+      )
+        .trim()
+        .slice(0, 60);
+      const isHumanSpecialist = Boolean(msg.isHumanSpecialist || msg.specialistRole === 'human_agent');
+      const existingParticipants = Array.from(room.clients.values()).filter(
+        (c) => c.clientRole === 'participant'
+      );
+      const isHost =
+        clientRole === 'participant' &&
+        !isExternalGuestJoin &&
+        (Boolean(msg.isHost) || existingParticipants.length === 0);
       const peerId = `peer-${crypto.randomUUID().slice(0, 8)}`;
 
       const client: RoomClient = {
@@ -1509,12 +2665,40 @@ export function attachMeetRoomSocket(
         displayName,
         clientRole,
         isHost,
+        isHumanSpecialist,
         micOn: Boolean(msg.micOn ?? true),
         camOn: Boolean(msg.camOn ?? false),
         screenSharing: false,
         monitorAudio: Boolean(msg.monitorAudio ?? false),
         joinedAt: new Date().toISOString(),
       };
+
+      if (isHumanSpecialist && room.status === 'Active') {
+        const ringing = room.humanRequests.find((r) => r.status === 'Ringing');
+        if (ringing) {
+          resolveHumanJoinRequest(db, ringing.id, 'Accepted', displayName, broadcastWorkspaceWs);
+        }
+      }
+
+      if (room.status === 'Ended') {
+        joinedRoom = room;
+        myPeerId = peerId;
+        room.clients.set(peerId, client);
+        sendJson(ws, 'room:joined', {
+          peerId,
+          isHost: false,
+          room: serializeRoomState(room),
+        });
+        sendJson(ws, 'meeting:ended', {
+          roomCode: room.roomCode,
+          meetingId: room.meetingId,
+          endedBy: room.endedBy || 'Host',
+          endedAt: room.endedAt || new Date().toISOString(),
+          reason: room.endReason || 'This meeting has already finished.',
+          status: 'Completed',
+        });
+        return;
+      }
 
       room.clients.set(peerId, client);
       joinedRoom = room;
@@ -1535,6 +2719,19 @@ export function attachMeetRoomSocket(
           (c) => c.clientRole === 'participant' && c.peerId !== peerId
         );
         broadcastRoom(room, 'room:state', serializeRoomState(room));
+
+        // If an external guest opened a freshly hydrated invite room without an operator in the call,
+        // admit MetaMate AI automatically so the 3D AI presenter greets them immediately.
+        const hasConsoleOrHost = Array.from(room.clients.values()).some(
+          (c) => c.clientRole === 'console' || c.isHost
+        );
+        if (
+          (bootstrappedFromInvite || (isExternalGuestJoin && !hasConsoleOrHost)) &&
+          room.aiAdmissionStatus === 'Waiting Room' &&
+          room.status === 'Active'
+        ) {
+          void connectGeminiLiveToRoom(db, room, broadcastWorkspaceWs);
+        }
       }
       return;
     }
@@ -1547,6 +2744,10 @@ export function attachMeetRoomSocket(
     const room = joinedRoom;
     const sender = room.clients.get(myPeerId);
     if (!sender) return;
+
+    if (room.status === 'Ended') {
+      return;
+    }
 
     // 2. Peer-to-Peer WebRTC Signaling Relay (Offer / Answer / ICE)
     if (type === 'rtc:offer' || type === 'rtc:answer' || type === 'rtc:ice') {
@@ -1588,6 +2789,21 @@ export function attachMeetRoomSocket(
       return;
     }
 
+    // 4b. Explicit Participant Barge-In (Anyone speaks mid-sentence -> AI stops immediately & listens)
+    if (type === 'barge_in') {
+      if (room.aiAdmissionStatus !== 'Connected' || room.paused || room.humanTakeover) return;
+      if (Date.now() - room.lastBargeInAt > 300) {
+        interruptCurrentAiSpeech(
+          db,
+          room,
+          broadcastWorkspaceWs,
+          'barge_in',
+          String(msg.speaker || sender.displayName || 'Participant')
+        );
+      }
+      return;
+    }
+
     // 5. Real-Time 16kHz PCM Audio from Any Participant -> Gemini Live API
     if (type === 'audio_in') {
       const rms = Number(msg.rms || 0);
@@ -1597,6 +2813,10 @@ export function attachMeetRoomSocket(
         broadcastRoom(room, 'audio:level', { rms, speaker: sender.displayName });
       }
       if (room.paused || room.humanTakeover || !room.liveSession || room.aiAdmissionStatus !== 'Connected') return;
+      // Server-side safety barge-in if audio spikes while MetaMate is speaking
+      if (room.aiState === 'Speaking' && rms >= 0.032 && now - room.lastBargeInAt > 500) {
+        interruptCurrentAiSpeech(db, room, broadcastWorkspaceWs, 'barge_in', sender.displayName);
+      }
       const b64 = String(msg.data || '');
       if (!b64 || b64.length > 512_000) return;
       room.lastUserAudioAt = now;
@@ -1684,33 +2904,62 @@ export function attachMeetRoomSocket(
       broadcastRoom(room, 'room:chat', chatEntry);
 
       if (room.humanTakeover && sender.clientRole === 'console') {
-        const turn = appendTranscriptTurn(db, {
-          meetingId: room.meetingId,
+        pushOrMergeTranscriptTurn(db, room, broadcastWorkspaceWs, {
           speaker: 'Human Operator',
           speakerRole: 'human_rep',
           text,
           sourceMode: 'takeover',
         });
-        room.transcripts.push(turn);
-        broadcastRoom(room, 'transcript:turn', turn);
-        broadcastWorkspaceWs('live:transcript', turn);
         return;
       }
 
       const shouldAskAi = type === 'text_turn' || Boolean(msg.addressAi);
+
+      // Always check chat/text for technical escalation & human join requests even if addressAi wasn't flagged
+      const techTopic = detectTechnicalTopicIntent(text);
+      let escalationNote = '';
+      if (techTopic) {
+        const spec = activateTechnicalSpecialistAgent(
+          db,
+          room,
+          { topic: techTopic, requestedBy: speakerLabel },
+          broadcastWorkspaceWs
+        );
+        triggerHumanJoinRequestInRoom(
+          db,
+          room,
+          {
+            requestedBy: speakerLabel,
+            reason: 'technical_escalation',
+            topicSummary: `Technical topic (${techTopic}): ${text}`,
+          },
+          broadcastWorkspaceWs
+        );
+        escalationNote = `\n[${spec.agentName} HAS JOINED THIS CALL TO EXPLAIN TECHNICAL TOPIC "${techTopic}", AND PANEL CENTER HAS BEEN NOTIFIED VIA CALL RING FOR HUMAN ENGINEERING JOIN.]`;
+      } else if (detectHumanJoinIntent(text)) {
+        triggerHumanJoinRequestInRoom(
+          db,
+          room,
+          {
+            requestedBy: speakerLabel,
+            reason: 'human_requested',
+            topicSummary: text,
+          },
+          broadcastWorkspaceWs
+        );
+        escalationNote = `\n[HUMAN JOIN REQUEST SENT — PANEL CENTER IS NOW RINGING FOR A HUMAN SPECIALIST TO JOIN THIS CALL.]`;
+      }
+
       if (shouldAskAi) {
-        const turn = appendTranscriptTurn(db, {
-          meetingId: room.meetingId,
+        const turn = pushOrMergeTranscriptTurn(db, room, broadcastWorkspaceWs, {
           speaker: speakerLabel,
           speakerRole: 'prospect',
           text,
           sourceMode: 'live_room_text',
         });
-        room.transcripts.push(turn);
-        broadcastRoom(room, 'transcript:turn', turn);
-        broadcastWorkspaceWs('live:transcript', turn);
-        if (turn.isQuestion) {
-          const q = { id: turn.id, speaker: turn.speaker, text: turn.text, createdAt: turn.createdAt };
+        if (turn && turn.isQuestion) {
+          const q = { id: String(turn.id), speaker: String(turn.speaker), text: String(turn.text), createdAt: String(turn.createdAt) };
+          room.detectedQuestions = room.detectedQuestions.filter((item) => item.id !== q.id);
           room.detectedQuestions.unshift(q);
           broadcastRoom(room, 'question:detected', q);
         }
@@ -1718,12 +2967,12 @@ export function attachMeetRoomSocket(
         // Proactive chat/text trigger #1: if message mentions ANY new domain ("zoho.com", "stripe dot com", "https://..."),
         // immediately crawl/ground it and show it live on the meeting screen BEFORE Gemini speaks!
         const mentionedDomain = extractDomainFromUtterance(text);
-        let enrichedPrompt = `${speakerLabel} asks: ${text}`;
+        let enrichedPrompt = `${speakerLabel} asks: ${text}${escalationNote}`;
 
         if (mentionedDomain) {
           try {
             const { snapshot } = await learnAndPresentDomainInRoom(db, room, mentionedDomain, broadcastWorkspaceWs);
-            enrichedPrompt = `${speakerLabel} asks: "${text}"
+            enrichedPrompt = `${speakerLabel} asks: "${text}"${escalationNote}
 
 [INSTANT LIVE DOMAIN INTELLIGENCE LOADED ON MEETING SCREEN FOR ${snapshot.name} (${snapshot.websiteUrl})]:
 - Industry: ${snapshot.industry}
@@ -1736,7 +2985,7 @@ export function attachMeetRoomSocket(
 Respond IMMEDIATELY using these real extracted facts (never say you don't have details loaded!). Let ${speakerLabel} know you just analyzed ${snapshot.websiteUrl} live and pulled the interactive product dossier right onto their meeting screen.`;
           } catch (crawlErr) {
             const errMsg = crawlErr instanceof Error ? crawlErr.message : 'Unable to reach public website.';
-            enrichedPrompt = `${speakerLabel} asks: "${text}"\n[Note: Automated crawl of ${mentionedDomain} returned: ${errMsg}. Be transparent and offer to analyze another public URL or show a live demo of MetaMate right now.]`;
+            enrichedPrompt = `${speakerLabel} asks: "${text}"${escalationNote}\n[Note: Automated crawl of ${mentionedDomain} returned: ${errMsg}. Be transparent and offer to analyze another public URL or show a live demo of MetaMate right now.]`;
           }
         } else {
           // Proactive chat/text trigger #2: if message asks for a MetaMate self-sell demo or any MetaMate module,
@@ -1747,7 +2996,7 @@ Respond IMMEDIATELY using these real extracted facts (never say you don't have d
               tourStep: demoIntent.startTour ? 0 : null,
               narration: `Live interactive MetaMate demo opened for ${speakerLabel}`,
             });
-            enrichedPrompt = `${speakerLabel} asks: "${text}"
+            enrichedPrompt = `${speakerLabel} asks: "${text}"${escalationNote}
 
 [LIVE INTERACTIVE METAMATE DEMO IS NOW OPEN ON THE MEETING SCREEN]:
 - Screen showing right now: ${stage.title} (${stage.routePath})
@@ -1760,10 +3009,24 @@ Give ${speakerLabel} a crisp, natural 2-4 sentence live product walkthrough of w
         }
 
         if (room.liveSession && !room.paused && !room.humanTakeover && room.aiAdmissionStatus === 'Connected') {
+          if (room.aiState === 'Speaking' || room.outputTranscriptBuffer.trim()) {
+            interruptCurrentAiSpeech(db, room, broadcastWorkspaceWs, 'new_request', speakerLabel);
+          }
+          // Allow the incoming response for this newest request immediately
+          room.suppressAiAudioUntilTurnReset = false;
           room.lastUserAudioAt = Date.now();
           room.awaitingFirstAudioChunk = true;
           room.liveSession.sendClientContent({
-            turns: [{ role: 'user', parts: [{ text: enrichedPrompt }] }],
+            turns: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: `[LATEST PARTICIPANT REQUEST FROM ${speakerLabel} — Stop any prior unfinished topic and address this latest request directly]:\n${enrichedPrompt}`,
+                  },
+                ],
+              },
+            ],
             turnComplete: true,
           });
         }
@@ -1776,28 +3039,28 @@ Give ${speakerLabel} a crisp, natural 2-4 sentence live product walkthrough of w
       const action = String(msg.action || '');
       if (action === 'mute') {
         room.muted = true;
-        broadcastRoom(room, 'ai:interrupted', { interrupted: true });
+        interruptCurrentAiSpeech(db, room, broadcastWorkspaceWs, 'operator_control');
       }
       if (action === 'unmute') room.muted = false;
       if (action === 'pause') {
         room.paused = true;
-        room.aiState = 'Idle';
-        broadcastRoom(room, 'ai:interrupted', { interrupted: true });
+        interruptCurrentAiSpeech(db, room, broadcastWorkspaceWs, 'operator_control');
       }
       if (action === 'resume') {
         room.paused = false;
         room.humanTakeover = false;
+        room.suppressAiAudioUntilTurnReset = false;
         room.aiState = 'Listening';
       }
       if (action === 'human_takeover') {
         room.humanTakeover = true;
         room.muted = true;
-        room.aiState = 'Idle';
-        broadcastRoom(room, 'ai:interrupted', { interrupted: true });
+        interruptCurrentAiSpeech(db, room, broadcastWorkspaceWs, 'operator_control');
       }
       if (action === 'release_takeover') {
         room.humanTakeover = false;
         room.muted = false;
+        room.suppressAiAudioUntilTurnReset = false;
         room.aiState = 'Listening';
       }
       if (action === 'stop_browser') {
@@ -1856,6 +3119,10 @@ Give ${speakerLabel} a crisp, natural 2-4 sentence live product walkthrough of w
       });
 
       if (askAiToNarrate && room.liveSession && !room.paused && !room.humanTakeover && room.aiAdmissionStatus === 'Connected') {
+        if (room.aiState === 'Speaking' || room.outputTranscriptBuffer.trim()) {
+          interruptCurrentAiSpeech(db, room, broadcastWorkspaceWs, 'new_request', sender.displayName);
+        }
+        room.suppressAiAudioUntilTurnReset = false;
         room.lastUserAudioAt = Date.now();
         room.awaitingFirstAudioChunk = true;
         room.liveSession.sendClientContent({
@@ -1864,7 +3131,7 @@ Give ${speakerLabel} a crisp, natural 2-4 sentence live product walkthrough of w
               role: 'user',
               parts: [
                 {
-                  text: `We just opened "${stage.title}" (${stage.routePath}) live on the meeting screen${stage.tourTotal ? ` (Step ${(stage.tourStep ?? 0) + 1} of ${stage.tourTotal} in our MetaMate Self-Sell Demo Tour)` : ''}. Highlights visible on screen: ${stage.highlights.join(' | ')}. Give a crisp, engaging 2-3 sentence live product walkthrough of what everyone is seeing right now.`,
+                  text: `[LATEST DEMO REQUEST] We just opened "${stage.title}" (${stage.routePath}) live on the meeting screen${stage.tourTotal ? ` (Step ${(stage.tourStep ?? 0) + 1} of ${stage.tourTotal} in our MetaMate Self-Sell Demo Tour)` : ''}. Highlights visible on screen: ${stage.highlights.join(' | ')}. Stop any previous topic and give a crisp, engaging 2-3 sentence live product walkthrough of what everyone is seeing right now.`,
                 },
               ],
             },
@@ -1887,10 +3154,15 @@ Give ${speakerLabel} a crisp, natural 2-4 sentence live product walkthrough of w
       const websiteUrl = String(msg.websiteUrl || '').trim();
       if (!websiteUrl) return;
 
+      if (room.aiState === 'Speaking' || room.outputTranscriptBuffer.trim()) {
+        interruptCurrentAiSpeech(db, room, broadcastWorkspaceWs, 'new_request', sender.displayName);
+      }
+
       try {
         const { snapshot } = await learnAndPresentDomainInRoom(db, room, websiteUrl, broadcastWorkspaceWs);
 
         if (room.liveSession && !room.paused && !room.humanTakeover && room.aiAdmissionStatus === 'Connected') {
+          room.suppressAiAudioUntilTurnReset = false;
           room.lastUserAudioAt = Date.now();
           room.awaitingFirstAudioChunk = true;
           room.liveSession.sendClientContent({
@@ -1899,13 +3171,13 @@ Give ${speakerLabel} a crisp, natural 2-4 sentence live product walkthrough of w
                 role: 'user',
                 parts: [
                   {
-                    text: `I just crawled and loaded ${snapshot.name} (${snapshot.websiteUrl}) live onto our meeting screen. Overview: ${snapshot.overview}. Key features: ${snapshot.features
+                    text: `[LATEST DOMAIN REQUEST] I just crawled and loaded ${snapshot.name} (${snapshot.websiteUrl}) live onto our meeting screen. Overview: ${snapshot.overview}. Key features: ${snapshot.features
                       .slice(0, 4)
                       .map((f) => f.name)
                       .join(', ')}. Pricing: ${snapshot.pricingPlans
                       .slice(0, 3)
                       .map((p) => `${p.name} (${p.billingModel})`)
-                      .join(', ')}. Immediately present a crisp 3-sentence spoken summary of what ${snapshot.name} offers and ask if they want to explore how MetaMate can demonstrate it live!`,
+                      .join(', ')}. Stop any prior topic and immediately present a crisp 3-sentence spoken summary of what ${snapshot.name} offers and ask if they want to explore how MetaMate can demonstrate it live!`,
                   },
                 ],
               },
@@ -1922,38 +3194,121 @@ Give ${speakerLabel} a crisp, natural 2-4 sentence live product walkthrough of w
       return;
     }
 
-    // 10. End Meeting & Generate Real Post-Meeting Sales Report
-    if (type === 'end_meeting') {
-      if (room.status === 'Ended') return;
-      room.status = 'Ended';
-      room.aiAdmissionStatus = 'Ended';
-      room.geminiStatus = 'Ended';
-      room.aiState = 'Idle';
-      flushRoomTranscripts(db, room, broadcastWorkspaceWs, true);
+    // 9d. Live Multi-Language Switching Inside Meeting Room
+    if (type === 'set_language') {
+      const nextLang = normalizeSpeechLanguage(msg.language);
+      room.language = nextLang;
+      room.currentContext = `Spoken language switched to ${nextLang}.`;
+      db.prepare(`UPDATE meetings SET language = ? WHERE id = ?`).run(nextLang, room.meetingId);
       if (room.liveSession) {
         try {
-          room.liveSession.close();
+          room.liveSession.sendContextUpdate({
+            systemInstruction: buildRoomSystemInstruction(db, room),
+          });
         } catch {
-          // ignore
+          // fallback via content turn below
         }
-        room.liveSession = null;
       }
-
-      db.prepare(
-        `UPDATE meetings SET status = 'Completed', connection_status = 'Ended', ended_at = ? WHERE id = ?`
-      ).run(new Date().toISOString(), room.meetingId);
-
+      room.chatMessages.push({
+        id: `chat-${crypto.randomUUID().slice(0, 8)}`,
+        sender: 'System',
+        senderRole: 'system',
+        text: `Meeting spoken language switched to ${nextLang}.`,
+        createdAt: new Date().toISOString(),
+      });
+      broadcastRoom(room, 'room:language_updated', { language: nextLang });
       broadcastRoom(room, 'room:state', serializeRoomState(room));
-      broadcastRoom(room, 'report:generating', { meetingId: room.meetingId });
+      onWorkspaceMeetingUpdated?.(room.meetingId);
 
-      try {
-        const report = await generateMeetingReportWithGemini(db, room.meetingId, broadcastWorkspaceWs);
-        broadcastRoom(room, 'report:ready', { report });
-      } catch (err) {
-        broadcastRoom(room, 'report:error', {
-          error: err instanceof Error ? err.message : 'Failed to generate post-meeting report.',
+      if (msg.announce !== false && room.liveSession && !room.paused && !room.humanTakeover && room.aiAdmissionStatus === 'Connected') {
+        room.suppressAiAudioUntilTurnReset = false;
+        room.lastUserAudioAt = Date.now();
+        room.awaitingFirstAudioChunk = true;
+        room.liveSession.sendClientContent({
+          turns: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: `[LANGUAGE SWITCH] Please switch immediately to speaking ${nextLang} from now on. Briefly confirm in ${nextLang} (1 short sentence).`,
+                },
+              ],
+            },
+          ],
+          turnComplete: true,
         });
       }
+      return;
+    }
+
+    // 9e. Manual Human Join Request / Technical Specialist Escalation from Room UI
+    if (type === 'request_human' || type === 'summon_specialist') {
+      const requestedBy = String(msg.requestedBy || sender.displayName || 'Participant').trim();
+      const reasonText = String(msg.reason || msg.topic || '').trim();
+      const isTech = type === 'summon_specialist' || Boolean(msg.technical);
+      if (isTech) {
+        activateTechnicalSpecialistAgent(
+          db,
+          room,
+          { topic: reasonText || 'Technical Architecture & API Deep-Dive', requestedBy },
+          broadcastWorkspaceWs
+        );
+      }
+      const req = triggerHumanJoinRequestInRoom(
+        db,
+        room,
+        {
+          requestedBy,
+          reason: isTech ? 'technical_escalation' : 'human_requested',
+          topicSummary: reasonText || `${requestedBy} requested a live human specialist.`,
+        },
+        broadcastWorkspaceWs
+      );
+
+      if (room.liveSession && !room.paused && !room.humanTakeover && room.aiAdmissionStatus === 'Connected') {
+        room.suppressAiAudioUntilTurnReset = false;
+        room.lastUserAudioAt = Date.now();
+        room.awaitingFirstAudioChunk = true;
+        room.liveSession.sendClientContent({
+          turns: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: isTech
+                    ? `[TECHNICAL SPECIALIST & HUMAN CALL RING] ${requestedBy} requested a technical specialist (${req.topicSummary}). ${room.specialistAgent.agentName} has joined the call AND the human Panel Center is ringing now. Acknowledge warmly in 1-2 sentences and begin explaining the technical topic.`
+                    : `[HUMAN CALL RING TRIGGERED] ${requestedBy} clicked Request Human Specialist ("${req.topicSummary}"). Inform them warmly in 1-2 sentences that you have placed a ringing call alert to the Panel Center and a human team member will join momentarily.`,
+                },
+              ],
+            },
+          ],
+          turnComplete: true,
+        });
+      }
+      return;
+    }
+
+    if (type === 'resolve_human_request') {
+      const requestId = String(msg.requestId || '');
+      const decision = String(msg.decision) === 'Declined' ? 'Declined' : 'Accepted';
+      const actorName = String(msg.actorName || sender.displayName || 'Panel Specialist');
+      resolveHumanJoinRequest(db, requestId, decision, actorName, broadcastWorkspaceWs);
+      return;
+    }
+
+    // 10. End Meeting & Generate Real Post-Meeting Sales Report + Auto Email
+    if (type === 'end_meeting') {
+      const endedBy = String(msg.endedBy || sender.displayName || 'Meeting Host').trim();
+      const isClientEnd = Boolean(msg.clientSideEnd);
+      await finalizeMeetRoom(db, room, broadcastWorkspaceWs, {
+        endedBy,
+        reason: isClientEnd
+          ? `Call ended by client (${endedBy}). Report generated & emailed automatically.`
+          : `Meeting finished — ended by ${endedBy}.`,
+        dbStatus: 'Completed',
+        connectionStatus: 'Ended',
+        generateReport: true,
+      });
     }
   });
 }

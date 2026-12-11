@@ -13,6 +13,49 @@ export const GEMINI_MODELS = {
   live: 'gemini-4-live',
 } as const;
 
+export type GeminiTaskType =
+  | 'reasoning'
+  | 'fastLite'
+  | 'transcribe'
+  | 'tts'
+  | 'live'
+  | 'embedding';
+
+export const GEMINI_MODEL_CHAINS: Record<GeminiTaskType, readonly string[]> = {
+  reasoning: [
+    'gemini-4-hydrogen',
+    'gemini-3.5-flash-lite',
+    'gemini-4-neon',
+    'gemini-4-argon',
+    'gemini-4-carbon',
+  ],
+  fastLite: ['gemini-3.5-flash-lite', 'gemini-4-hydrogen', 'gemini-4-neon'],
+  transcribe: ['gemini-3.5-transcribe', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
+  tts: ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'],
+  live: ['gemini-4-live', 'gemini-4-live-translate'],
+  embedding: ['gemini-embedding-2'],
+};
+
+interface ModelHealthEntry {
+  downUntil: number;
+  lastError: string;
+  lastFailedAt: number;
+  failureCount: number;
+}
+
+interface FailoverEventEntry {
+  id: string;
+  operation: string;
+  fromModel: string;
+  toModel: string;
+  reason: string;
+  createdAt: string;
+}
+
+const DEFAULT_MODEL_COOLDOWN_MS = 90_000;
+const modelHealthMap = new Map<string, ModelHealthEntry>();
+const recentFailovers: FailoverEventEntry[] = [];
+
 let sharedAi: GoogleGenAI | null = null;
 let sharedTtsAi: GoogleGenAI | null = null;
 let sharedLiveAi: GoogleGenAI | null = null;
@@ -75,6 +118,155 @@ export function getLiveClient(): GoogleGenAI {
 
 export function isGeminiConfigured(): boolean {
   return Boolean(process.env.GEMINI_API_KEY?.trim());
+}
+
+export function extractErrorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'string') return err;
+  try {
+    return JSON.stringify(err);
+  } catch {
+    return String(err);
+  }
+}
+
+export function isModelUnavailableError(err: unknown): boolean {
+  const msg = extractErrorMessage(err);
+  return (
+    /\b(429|500|502|503|504|404)\b/i.test(msg) ||
+    /UNAVAILABLE|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED|INTERNAL|NOT_FOUND|high demand|overloaded|temporarily unavailable|capacity|try again later|model.*not found/i.test(
+      msg
+    )
+  );
+}
+
+export function isImmediateModelSwitchError(err: unknown): boolean {
+  const msg = extractErrorMessage(err);
+  return (
+    /\b(503|502|504|429|404|403)\b/i.test(msg) ||
+    /UNAVAILABLE|RESOURCE_EXHAUSTED|NOT_FOUND|PERMISSION_DENIED|high demand|overloaded|temporarily unavailable|capacity|quota|model.*not found|paid/i.test(
+      msg
+    )
+  );
+}
+
+export function isApiKeyInvalidError(err: unknown): boolean {
+  const msg = extractErrorMessage(err);
+  return /API_KEY_INVALID|GEMINI_API_KEY is not configured|API key not valid/i.test(msg);
+}
+
+export function markModelTemporarilyDown(
+  model: string,
+  reason: string,
+  cooldownMs = DEFAULT_MODEL_COOLDOWN_MS
+): void {
+  const now = Date.now();
+  const prev = modelHealthMap.get(model);
+  modelHealthMap.set(model, {
+    downUntil: now + cooldownMs,
+    lastError: reason.slice(0, 320),
+    lastFailedAt: now,
+    failureCount: (prev?.failureCount || 0) + 1,
+  });
+}
+
+export function markModelHealthy(model: string): void {
+  modelHealthMap.delete(model);
+}
+
+export function recordModelFailover(
+  operation: string,
+  fromModel: string,
+  toModel: string,
+  reason: string
+): void {
+  const entry: FailoverEventEntry = {
+    id: `fov-${crypto.randomUUID().slice(0, 8)}`,
+    operation,
+    fromModel,
+    toModel,
+    reason: reason.slice(0, 260),
+    createdAt: new Date().toISOString(),
+  };
+  recentFailovers.unshift(entry);
+  if (recentFailovers.length > 25) recentFailovers.length = 25;
+  console.warn(
+    `[MetaMate AI Failover] ${operation}: "${fromModel}" unavailable (${entry.reason}). Switched automatically to "${toModel}".`
+  );
+}
+
+export function getOrderedCandidateModels(
+  taskOrModels: GeminiTaskType | readonly string[]
+): string[] {
+  const baseList = Array.isArray(taskOrModels)
+    ? [...taskOrModels]
+    : [...(GEMINI_MODEL_CHAINS[taskOrModels as GeminiTaskType] || GEMINI_MODEL_CHAINS.reasoning)];
+
+  const unique: string[] = [];
+  for (const m of baseList) {
+    if (m && !unique.includes(m)) unique.push(m);
+  }
+
+  const now = Date.now();
+  const healthy: string[] = [];
+  const coolingDown: Array<{ model: string; downUntil: number }> = [];
+
+  for (const model of unique) {
+    const entry = modelHealthMap.get(model);
+    if (!entry || entry.downUntil <= now) {
+      if (entry && entry.downUntil <= now) {
+        modelHealthMap.delete(model);
+      }
+      healthy.push(model);
+    } else {
+      coolingDown.push({ model, downUntil: entry.downUntil });
+    }
+  }
+
+  coolingDown.sort((a, b) => a.downUntil - b.downUntil);
+  return [...healthy, ...coolingDown.map((c) => c.model)];
+}
+
+export function getModelFailoverStatus() {
+  const now = Date.now();
+  const downModels: Array<{
+    model: string;
+    cooldownRemainingMs: number;
+    lastError: string;
+    failureCount: number;
+  }> = [];
+
+  for (const [model, entry] of modelHealthMap.entries()) {
+    if (entry.downUntil > now) {
+      downModels.push({
+        model,
+        cooldownRemainingMs: entry.downUntil - now,
+        lastError: entry.lastError,
+        failureCount: entry.failureCount,
+      });
+    } else {
+      modelHealthMap.delete(model);
+    }
+  }
+
+  return {
+    chains: GEMINI_MODEL_CHAINS,
+    activePreferredModels: {
+      reasoning: getOrderedCandidateModels('reasoning')[0],
+      fastLite: getOrderedCandidateModels('fastLite')[0],
+      transcribe: getOrderedCandidateModels('transcribe')[0],
+      tts: getOrderedCandidateModels('tts')[0],
+      live: getOrderedCandidateModels('live')[0],
+      embedding: getOrderedCandidateModels('embedding')[0],
+    },
+    downModels,
+    recentFailovers: recentFailovers.slice(0, 12),
+  };
+}
+
+export function resetModelHealthForTests(): void {
+  modelHealthMap.clear();
+  recentFailovers.length = 0;
 }
 
 export function initAiUsageTable(db: DatabaseSync): void {
@@ -158,6 +350,7 @@ export function getAiUsageSummary(db: DatabaseSync) {
   return {
     geminiConfigured: isGeminiConfigured(),
     models: GEMINI_MODELS,
+    failover: getModelFailoverStatus(),
     totalCalls: Number(totals.total_calls || 0),
     okCalls: Number(totals.ok_calls || 0),
     errorCalls: Number(totals.error_calls || 0),
@@ -181,8 +374,9 @@ export function getAiUsageSummary(db: DatabaseSync) {
 }
 
 function isRetryableError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return /\b(429|500|502|503|504|RESOURCE_EXHAUSTED|UNAVAILABLE|DEADLINE_EXCEEDED)\b/i.test(msg);
+  const msg = extractErrorMessage(err);
+  return /\b(429|500|502|503|504)\b/i.test(msg) ||
+    /RESOURCE_EXHAUSTED|UNAVAILABLE|DEADLINE_EXCEEDED|ECONNRESET|ETIMEDOUT|fetch failed/i.test(msg);
 }
 
 export async function withGeminiRetry<T>(
@@ -203,6 +397,153 @@ export async function withGeminiRetry<T>(
       await new Promise((resolve) => setTimeout(resolve, delay));
     }
   }
+  throw lastError;
+}
+
+export async function executeGeminiWithModelFallback<T>(options: {
+  db?: DatabaseSync;
+  operation: string;
+  task?: GeminiTaskType;
+  models?: readonly string[];
+  invoke: (modelName: string) => Promise<T>;
+  maxTransientRetriesPerModel?: number;
+  skipUsageLog?: boolean;
+}): Promise<{
+  result: T;
+  modelUsed: string;
+  failovers: Array<{ model: string; error: string }>;
+}> {
+  const candidates = getOrderedCandidateModels(
+    options.models && options.models.length > 0
+      ? options.models
+      : options.task || 'reasoning'
+  );
+  const failovers: Array<{ model: string; error: string }> = [];
+  let lastError: unknown = new Error(`No Gemini models available for ${options.operation}.`);
+  const retriesPerModel = options.maxTransientRetriesPerModel ?? 2;
+
+  for (let idx = 0; idx < candidates.length; idx++) {
+    const modelName = candidates[idx];
+    const started = Date.now();
+
+    for (let attempt = 1; attempt <= retriesPerModel; attempt++) {
+      try {
+        const result = await options.invoke(modelName);
+        markModelHealthy(modelName);
+
+        if (options.db && !options.skipUsageLog) {
+          const tokens = extractUsageTokens(result);
+          recordAiUsage(options.db, {
+            operation: options.operation,
+            model: modelName,
+            ...tokens,
+            latencyMs: Date.now() - started,
+            status: 'ok',
+          });
+        }
+
+        return { result, modelUsed: modelName, failovers };
+      } catch (err) {
+        lastError = err;
+        const errMsg = extractErrorMessage(err);
+
+        // API key invalid applies to all models identically — abort immediately
+        if (isApiKeyInvalidError(err)) {
+          if (options.db && !options.skipUsageLog) {
+            recordAiUsage(options.db, {
+              operation: options.operation,
+              model: modelName,
+              latencyMs: Date.now() - started,
+              status: 'error',
+              errorMessage: errMsg,
+            });
+          }
+          throw err;
+        }
+
+        const hasNextModel = idx < candidates.length - 1;
+        const switchNow = isImmediateModelSwitchError(err) || isModelUnavailableError(err);
+
+        if (switchNow && hasNextModel) {
+          markModelTemporarilyDown(modelName, errMsg);
+          failovers.push({ model: modelName, error: errMsg });
+          recordModelFailover(options.operation, modelName, candidates[idx + 1], errMsg);
+          if (options.db && !options.skipUsageLog) {
+            recordAiUsage(options.db, {
+              operation: `${options.operation}_failover`,
+              model: modelName,
+              latencyMs: Date.now() - started,
+              status: 'error',
+              errorMessage: errMsg,
+            });
+          }
+          break; // Immediately move to next healthy candidate model
+        }
+
+        if (attempt < retriesPerModel && isRetryableError(err)) {
+          await new Promise((resolve) => setTimeout(resolve, 350 * attempt));
+          continue;
+        }
+
+        if (hasNextModel) {
+          markModelTemporarilyDown(modelName, errMsg, 45_000);
+          failovers.push({ model: modelName, error: errMsg });
+          recordModelFailover(options.operation, modelName, candidates[idx + 1], errMsg);
+          break;
+        }
+
+        if (options.db && !options.skipUsageLog) {
+          recordAiUsage(options.db, {
+            operation: options.operation,
+            model: modelName,
+            latencyMs: Date.now() - started,
+            status: 'error',
+            errorMessage: errMsg,
+          });
+        }
+        throw err;
+      }
+    }
+  }
+
+  throw lastError;
+}
+
+export async function connectLiveWithModelFallback<TSession>(options: {
+  operation: string;
+  models?: readonly string[];
+  connect: (modelName: string) => Promise<TSession>;
+}): Promise<{
+  session: TSession;
+  modelUsed: string;
+  failovers: Array<{ model: string; error: string }>;
+}> {
+  const candidates = getOrderedCandidateModels(options.models || 'live');
+  const failovers: Array<{ model: string; error: string }> = [];
+  let lastError: unknown = new Error('No Gemini Live models available.');
+
+  for (let idx = 0; idx < candidates.length; idx++) {
+    const modelName = candidates[idx];
+    try {
+      const session = await options.connect(modelName);
+      markModelHealthy(modelName);
+      return { session, modelUsed: modelName, failovers };
+    } catch (err) {
+      lastError = err;
+      const errMsg = extractErrorMessage(err);
+      if (isApiKeyInvalidError(err)) {
+        throw err;
+      }
+      if (idx < candidates.length - 1 && (isImmediateModelSwitchError(err) || isModelUnavailableError(err))) {
+        markModelTemporarilyDown(modelName, errMsg);
+        failovers.push({ model: modelName, error: errMsg });
+        recordModelFailover(options.operation, modelName, candidates[idx + 1], errMsg);
+        continue;
+      }
+      throw err;
+    }
+  }
+
   throw lastError;
 }
 

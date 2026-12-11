@@ -105,10 +105,17 @@ export function PromoVideoStudioPage() {
   // Playback & Export Recording State
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [isExporting, setIsExporting] = useState<boolean>(false);
+  const [isConvertingMp4, setIsConvertingMp4] = useState<boolean>(false);
   const [exportProgressPct, setExportProgressPct] = useState<number>(0);
   const [currentTimeSec, setCurrentTimeSec] = useState<number>(0);
   const [lastExportUrl, setLastExportUrl] = useState<string | null>(null);
   const [lastExportFilename, setLastExportFilename] = useState<string>('');
+  const [readyMp4Info, setReadyMp4Info] = useState<{
+    available: boolean;
+    sizeBytes: number;
+    downloadUrl: string | null;
+    previewUrl: string | null;
+  } | null>(null);
 
   // Canvas & Web Audio Engine Refs
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -123,6 +130,7 @@ export function PromoVideoStudioPage() {
   const lastTriggeredSceneRef = useRef<number>(-1);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
+  const exportingRef = useRef<boolean>(false);
 
   // Compute exact timeline windows (auto-syncing to generated TTS WAV durations when available!)
   const sceneTimeline = useMemo(() => {
@@ -286,6 +294,15 @@ export function PromoVideoStudioPage() {
   );
 
   useEffect(() => {
+    fetch('/api/promo-video/ready-status')
+      .then((r) => r.json())
+      .then((data) => {
+        if (data && typeof data.available === 'boolean') {
+          setReadyMp4Info(data);
+        }
+      })
+      .catch(() => {});
+
     return () => {
       stopPlayback(false);
       if (audioCtxRef.current) {
@@ -330,7 +347,7 @@ export function PromoVideoStudioPage() {
 
         const activeIdx = drawAtTime(t);
         setCurrentTimeSec(t);
-        if (isExporting) {
+        if (exportingRef.current) {
           setExportProgressPct(Math.min(99, Math.round((t / totalDurationSec) * 100)));
         }
 
@@ -433,16 +450,16 @@ export function PromoVideoStudioPage() {
     }
   };
 
-  // Real HD Video + Mixed Audio Export (MediaRecorder -> downloadable .webm / .mp4!)
+  // Real HD Video + Mixed Audio Export (MediaRecorder -> Server FFmpeg MP4 transcode -> Download .mp4!)
   const handleExportVideo = () => {
-    if (isExporting) return;
+    if (exportingRef.current || isExporting) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     stopPlayback(true);
     ensureAudioGraph();
 
     if (typeof MediaRecorder === 'undefined') {
-      notify('MediaRecorder is not supported in this browser. Try Chrome or Edge for HD video export.', 'error');
+      notify('MediaRecorder is not supported in this browser. Use the Instant Download 1080p MP4 button instead.', 'error');
       return;
     }
 
@@ -478,18 +495,39 @@ export function PromoVideoStudioPage() {
         }
       };
 
-      recorder.onstop = () => {
-        const ext = supportedMime.includes('mp4') ? 'mp4' : 'webm';
-        const blob = new Blob(recordedChunksRef.current, { type: supportedMime || 'video/webm' });
+      recorder.onstop = async () => {
+        exportingRef.current = false;
+        const rawBlob = new Blob(recordedChunksRef.current, { type: supportedMime || 'video/webm' });
+        let finalBlob = rawBlob;
+        let ext = supportedMime.includes('mp4') ? 'mp4' : 'webm';
+
+        if (ext !== 'mp4') {
+          setIsConvertingMp4(true);
+          try {
+            const convertRes = await fetch('/api/promo-video/convert-mp4', {
+              method: 'POST',
+              headers: { 'Content-Type': 'video/webm' },
+              body: rawBlob,
+            });
+            if (convertRes.ok) {
+              finalBlob = await convertRes.blob();
+              ext = 'mp4';
+            }
+          } catch {
+            // Fall back to direct WebM download cleanly
+          } finally {
+            setIsConvertingMp4(false);
+          }
+        }
+
         if (lastExportUrl) URL.revokeObjectURL(lastExportUrl);
-        const url = URL.createObjectURL(blob);
+        const url = URL.createObjectURL(finalBlob);
         const filename = `metamate-saas-ad-${aspectFormat.replace(':', 'x')}.${ext}`;
         setLastExportUrl(url);
         setLastExportFilename(filename);
         setIsExporting(false);
         setExportProgressPct(100);
 
-        // Trigger immediate download
         const a = document.createElement('a');
         a.href = url;
         a.download = filename;
@@ -499,6 +537,7 @@ export function PromoVideoStudioPage() {
         notify(`HD Social Ad Video exported (${filename}) with voiceover & music!`, 'success');
       };
 
+      exportingRef.current = true;
       setIsExporting(true);
       setExportProgressPct(1);
       recorder.start(250);
@@ -512,6 +551,7 @@ export function PromoVideoStudioPage() {
         }, 250);
       });
     } catch (err) {
+      exportingRef.current = false;
       setIsExporting(false);
       notify(err instanceof Error ? err.message : 'Unable to start HD video export.', 'error');
     }
@@ -583,18 +623,35 @@ export function PromoVideoStudioPage() {
               </span>
             </button>
 
+            {readyMp4Info?.available && readyMp4Info.downloadUrl && (
+              <a
+                href={readyMp4Info.downloadUrl}
+                download="metamate-saas-commercial.mp4"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0A0A0A] hover:bg-neutral-800 rounded-lg"
+              >
+                <Download className="w-3.5 h-3.5 text-[#FF6B1A]" />
+                <span>Download Instant 1080p MP4</span>
+              </a>
+            )}
+
             <button
               type="button"
               onClick={handleExportVideo}
-              disabled={isExporting || generatingVoice}
+              disabled={isExporting || isConvertingMp4 || generatingVoice}
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#FF6B1A] hover:bg-[#E55A0F] rounded-lg disabled:opacity-50"
             >
-              {isExporting ? (
+              {isExporting || isConvertingMp4 ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
                 <Download className="w-3.5 h-3.5" />
               )}
-              <span>{isExporting ? `Recording HD Video (${exportProgressPct}%)` : `Export ${aspectFormat} Ad Video`}</span>
+              <span>
+                {isConvertingMp4
+                  ? 'Encoding MP4...'
+                  : isExporting
+                    ? `Recording HD Video (${exportProgressPct}%)`
+                    : `Render Custom ${aspectFormat} MP4`}
+              </span>
             </button>
           </div>
         </div>
@@ -604,6 +661,25 @@ export function PromoVideoStudioPage() {
       <main className="flex-1 max-w-[1520px] w-full mx-auto p-5 grid grid-cols-1 xl:grid-cols-12 gap-6">
         {/* Left 8 Columns: Cinema Canvas Stage + Transport Controls + Scene Strip */}
         <div className="xl:col-span-8 flex flex-col gap-4">
+          {readyMp4Info?.available && readyMp4Info.downloadUrl && !lastExportUrl && (
+            <div className="bg-white border border-neutral-300 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-2 text-[#0A0A0A]">
+                <CheckCircle2 className="w-4 h-4 text-[#FF6B1A] shrink-0" />
+                <span>
+                  <strong>Pre-Rendered 1080p Launch Commercial Ready:</strong> Studio Gemini AI voiceover + Velocity Launch music ({(readyMp4Info.sizeBytes / (1024 * 1024)).toFixed(1)} MB MP4).
+                </span>
+              </div>
+              <a
+                href={readyMp4Info.downloadUrl}
+                download="metamate-saas-commercial.mp4"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#0A0A0A] text-white rounded-lg hover:bg-neutral-800 shrink-0"
+              >
+                <Download className="w-3.5 h-3.5 text-[#FF6B1A]" />
+                <span>Download MP4</span>
+              </a>
+            </div>
+          )}
+
           {generatingVoice && (
             <div className="bg-white border-2 border-[#FF6B1A] rounded-xl px-4 py-3 flex items-center gap-3 text-xs">
               <Loader2 className="w-4 h-4 text-[#FF6B1A] animate-spin shrink-0" />
@@ -620,7 +696,7 @@ export function PromoVideoStudioPage() {
             <div className="bg-white border border-neutral-300 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
               <div className="flex items-center gap-2 text-[#0A0A0A] font-semibold">
                 <CheckCircle2 className="w-4 h-4 text-[#FF6B1A]" />
-                <span>Export ready: {lastExportFilename} (HD 60fps + Voiceover + Music)</span>
+                <span>Export ready: {lastExportFilename} (HD + Voiceover + Music)</span>
               </div>
               <a
                 href={lastExportUrl}

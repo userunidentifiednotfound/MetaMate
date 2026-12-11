@@ -24,6 +24,10 @@ import {
   ShieldCheck,
   Video,
   Film,
+  PhoneIncoming,
+  PhoneOff,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { BrandMark } from '../BrandMark';
 import { ResilientImage } from '../ResilientImage';
@@ -63,7 +67,6 @@ const NAV_SECTIONS = [
       { to: '/dashboard/audit-logs', label: 'Audit Logs', icon: ShieldCheck, end: false },
       { to: '/dashboard/integrations', label: 'Integrations', icon: Blocks, end: false },
       { to: '/dashboard/settings', label: 'Settings', icon: Settings, end: false },
-      { to: '/promo-video', label: 'Social Ad Studio', icon: Film, end: false },
     ],
   },
 ] as const;
@@ -91,10 +94,104 @@ const ROUTE_TITLES: Record<string, string> = {
 
 export function DashboardLayout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [ringMuted, setRingMuted] = useState(false);
+  const [resolvingReqId, setResolvingReqId] = useState<string | null>(null);
   const [rbacRole, setRbacRole] = useState<WorkspaceRbacRole>(getActiveRbacRole());
   const location = useLocation();
   const navigate = useNavigate();
-  const { state } = useApp();
+  const { state, humanJoinRequests, resolveHumanJoinRequest } = useApp();
+
+  const activeRingingRequests = humanJoinRequests.filter((r) => r.status === 'Ringing');
+  const activeRingRequest = activeRingingRequests[0] || null;
+  const activeRingId = activeRingRequest?.id || null;
+
+  useEffect(() => {
+    setRingMuted(false);
+  }, [activeRingId]);
+
+  useEffect(() => {
+    if (!activeRingId || ringMuted) return;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+
+    let audioCtx: AudioContext | null = null;
+    try {
+      audioCtx = new AudioCtx();
+    } catch {
+      return;
+    }
+
+    const playRingBurst = () => {
+      if (!audioCtx || audioCtx.state === 'closed') return;
+      if (audioCtx.state === 'suspended') {
+        void audioCtx.resume().catch(() => {});
+      }
+      const now = audioCtx.currentTime;
+      const playTonePair = (offsetSec: number, durSec: number) => {
+        if (!audioCtx) return;
+        const gain = audioCtx.createGain();
+        const osc1 = audioCtx.createOscillator();
+        const osc2 = audioCtx.createOscillator();
+        osc1.type = 'sine';
+        osc2.type = 'sine';
+        osc1.frequency.setValueAtTime(523.25, now + offsetSec);
+        osc2.frequency.setValueAtTime(659.25, now + offsetSec);
+        gain.gain.setValueAtTime(0.0001, now + offsetSec);
+        gain.gain.exponentialRampToValueAtTime(0.08, now + offsetSec + 0.03);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + offsetSec + durSec);
+        osc1.connect(gain);
+        osc2.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc1.start(now + offsetSec);
+        osc2.start(now + offsetSec);
+        osc1.stop(now + offsetSec + durSec + 0.02);
+        osc2.stop(now + offsetSec + durSec + 0.02);
+      };
+      playTonePair(0, 0.32);
+      playTonePair(0.4, 0.38);
+    };
+
+    const unlock = () => {
+      if (audioCtx && audioCtx.state === 'suspended') {
+        void audioCtx.resume().catch(() => {});
+      }
+    };
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    playRingBurst();
+    const timer = window.setInterval(playRingBurst, 2200);
+
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('pointerdown', unlock);
+      if (audioCtx && audioCtx.state !== 'closed') {
+        void audioCtx.close().catch(() => {});
+      }
+    };
+  }, [activeRingId, ringMuted]);
+
+  const handleAcceptIncomingCall = async () => {
+    if (!activeRingRequest) return;
+    setResolvingReqId(activeRingRequest.id);
+    const specialistName = state.settings.fullName || 'Panel Center Specialist';
+    await resolveHumanJoinRequest(activeRingRequest.id, 'Accepted', specialistName);
+    setResolvingReqId(null);
+    navigate(
+      `/meet/${activeRingRequest.roomCode}?role=human_agent&name=${encodeURIComponent(specialistName)}`
+    );
+  };
+
+  const handleDeclineIncomingCall = async () => {
+    if (!activeRingRequest) return;
+    setResolvingReqId(activeRingRequest.id);
+    await resolveHumanJoinRequest(
+      activeRingRequest.id,
+      'Declined',
+      state.settings.fullName || 'Panel Center Specialist'
+    );
+    setResolvingReqId(null);
+  };
 
   useEffect(() => {
     const onRoleChange = (ev: Event) => {
@@ -239,6 +336,17 @@ export function DashboardLayout() {
           </div>
 
           <div className="flex items-center gap-4 shrink-0">
+            {activeRingRequest && (
+              <button
+                type="button"
+                onClick={() => setRingMuted((m) => !m)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0A0A0A] bg-[#FFF5EE] border border-[#FF6B1A] rounded-lg whitespace-nowrap"
+              >
+                <PhoneIncoming className="w-3.5 h-3.5 text-[#FF6B1A]" />
+                <span>Incoming Call Ringing</span>
+              </button>
+            )}
+
             <Link
               to="/dashboard/audit-logs"
               className="hidden md:inline-flex items-center gap-1.5 text-xs text-neutral-600 hover:text-[#0A0A0A] transition-colors whitespace-nowrap"
@@ -284,6 +392,98 @@ export function DashboardLayout() {
           <Outlet />
         </main>
       </div>
+
+      {/* Global Panel Center Incoming Call Ringing Alert */}
+      {activeRingRequest && (
+        <div
+          role="alertdialog"
+          aria-modal="true"
+          aria-label="Panel Center incoming human join request"
+          className="fixed inset-0 z-[70] bg-black/55 flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-lg bg-white border-2 border-[#0A0A0A] rounded-xl shadow-2xl overflow-hidden">
+            <div className="bg-[#0A0A0A] text-white px-6 py-4 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-lg bg-[#FF6B1A] text-white flex items-center justify-center shrink-0">
+                  <PhoneIncoming className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-[11px] font-bold uppercase tracking-widest text-[#FF6B1A]">
+                    Panel Center Call Ringing ·{' '}
+                    {activeRingRequest.reason === 'technical_escalation'
+                      ? 'Technical Escalation'
+                      : 'Human Requested'}
+                  </p>
+                  <h2 className="text-base font-bold truncate">{activeRingRequest.meetingTitle}</h2>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRingMuted((m) => !m)}
+                title={ringMuted ? 'Unmute ringtone' : 'Mute ringtone'}
+                className="p-2 rounded-lg bg-white/10 hover:bg-white/20 text-white shrink-0"
+              >
+                {ringMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4">
+              <div className="grid grid-cols-2 gap-3 text-xs bg-[#FAFAFA] border border-neutral-200 rounded-lg p-3.5">
+                <div>
+                  <span className="text-neutral-500 block">Organization</span>
+                  <strong className="text-[#0A0A0A] font-semibold">{activeRingRequest.company}</strong>
+                </div>
+                <div>
+                  <span className="text-neutral-500 block">Requested By</span>
+                  <strong className="text-[#0A0A0A] font-semibold">
+                    {activeRingRequest.requestedBy} · Room {activeRingRequest.roomCode}
+                  </strong>
+                </div>
+              </div>
+
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-neutral-500 mb-1">
+                  Topic &amp; Reason
+                </p>
+                <p className="text-sm text-[#0A0A0A] leading-relaxed bg-neutral-50 border border-neutral-200 rounded-lg p-3">
+                  {activeRingRequest.topicSummary}
+                </p>
+              </div>
+
+              {activeRingRequest.reason === 'technical_escalation' && (
+                <p className="text-xs text-neutral-700">
+                  MetaMate Solutions Architect AI has entered the meeting to explain technical questions while waiting for a human specialist to join.
+                </p>
+              )}
+
+              <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2 border-t border-neutral-200">
+                <button
+                  type="button"
+                  disabled={resolvingReqId === activeRingRequest.id}
+                  onClick={() => void handleDeclineIncomingCall()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-neutral-700 bg-white border border-neutral-300 hover:border-[#0A0A0A] rounded-lg"
+                >
+                  <PhoneOff className="w-3.5 h-3.5" />
+                  <span>Decline</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={resolvingReqId === activeRingRequest.id}
+                  onClick={() => void handleAcceptIncomingCall()}
+                  className="inline-flex items-center gap-1.5 px-5 py-2.5 text-xs font-semibold text-white bg-[#FF6B1A] hover:bg-[#E55A0F] rounded-lg"
+                >
+                  <PhoneIncoming className="w-3.5 h-3.5" />
+                  <span>
+                    {resolvingReqId === activeRingRequest.id
+                      ? 'Joining Call...'
+                      : 'Accept & Join Call Now'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

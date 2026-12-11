@@ -5,7 +5,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import {
   GEMINI_MODELS,
   Type,
-  extractUsageTokens,
+  executeGeminiWithModelFallback,
   getAiClient,
   recordAiUsage,
   withGeminiRetry,
@@ -1113,51 +1113,33 @@ ${corpus}`;
     ],
   };
 
-  const modelsToTry = [GEMINI_MODELS.reasoning, GEMINI_MODELS.fastLite] as const;
-  let lastError: unknown = null;
+  try {
+    const { result: response } = await executeGeminiWithModelFallback({
+      db,
+      operation: 'product_intelligence_extract',
+      task: 'reasoning',
+      invoke: (modelName) =>
+        ai.models.generateContent({
+          model: modelName,
+          contents: [{ role: 'user', parts: [{ text: promptText }] }],
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema,
+          },
+        }),
+    });
 
-  for (const modelName of modelsToTry) {
-    const started = Date.now();
-    try {
-      const response = await ai.models.generateContent({
-        model: modelName,
-        contents: [{ role: 'user', parts: [{ text: promptText }] }],
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema,
-        },
-      });
-
-      const tokens = extractUsageTokens(response);
-      recordAiUsage(db, {
-        operation: 'product_intelligence_extract',
-        model: modelName,
-        ...tokens,
-        latencyMs: Date.now() - started,
-        status: 'ok',
-      });
-
-      const parsed = JSON.parse(response.text || '{}') as StructuredProductProfile;
-      return parsed;
-    } catch (err) {
-      lastError = err;
-      recordAiUsage(db, {
-        operation: 'product_intelligence_extract',
-        model: modelName,
-        latencyMs: Date.now() - started,
-        status: 'error',
-        errorMessage: err instanceof Error ? err.message : String(err),
-      });
+    const parsed = JSON.parse(response.text || '{}') as StructuredProductProfile;
+    return parsed;
+  } catch (err) {
+    // If Gemini models are momentarily rate-limited (429) or overloaded (503) during a live meeting,
+    // still return a strictly factual profile parsed directly from the real crawled HTML pages!
+    const errMsg = err instanceof Error ? err.message : String(err || '');
+    if (pages.length > 0 && /429|503|UNAVAILABLE|RESOURCE_EXHAUSTED|quota|rate|demand/i.test(errMsg)) {
+      return buildProfileFromCrawledPages(websiteUrl, pages);
     }
+    throw err;
   }
-
-  // If Gemini text quota is momentarily rate-limited (429) during a live meeting,
-  // still return a strictly factual profile parsed directly from the real crawled HTML pages!
-  const errMsg = lastError instanceof Error ? lastError.message : String(lastError || '');
-  if (pages.length > 0 && /429|RESOURCE_EXHAUSTED|quota|rate/i.test(errMsg)) {
-    return buildProfileFromCrawledPages(websiteUrl, pages);
-  }
-  throw lastError;
 }
 
 export async function crawlAndIndexCompanyWebsite(
@@ -1376,12 +1358,15 @@ async function researchDomainWithGeminiSearch(
   effectiveOrigin: string
 ): Promise<CrawledPage[]> {
   const ai = getAiClient();
-  const started = Date.now();
   try {
-    const response = await withGeminiRetry(() =>
-      ai.models.generateContent({
-        model: GEMINI_MODELS.reasoning,
-        contents: `Research the official public website ${effectiveOrigin} (domain: ${hostname}) using live Google Search.
+    const { result: response } = await executeGeminiWithModelFallback({
+      db,
+      operation: 'domain_live_search_grounding',
+      models: ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-4-neon'],
+      invoke: (modelName) =>
+        ai.models.generateContent({
+          model: modelName,
+          contents: `Research the official public website ${effectiveOrigin} (domain: ${hostname}) using live Google Search.
 Provide a factual, structured briefing covering:
 1. Official company name, product name, tagline, and industry.
 2. Clear overview of what the product/company does and who its target customers are.
@@ -1390,19 +1375,10 @@ Provide a factual, structured briefing covering:
 5. Key integrations, APIs, and typical business workflows.
 6. Common customer FAQs.
 Be strictly factual and grounded in current public web information from ${hostname} and authoritative sources.`,
-        config: {
-          tools: [{ googleSearch: {} }],
-        },
-      })
-    );
-
-    const tokens = extractUsageTokens(response);
-    recordAiUsage(db, {
-      operation: 'domain_live_search_grounding',
-      model: GEMINI_MODELS.reasoning,
-      ...tokens,
-      latencyMs: Date.now() - started,
-      status: 'ok',
+          config: {
+            tools: [{ googleSearch: {} }],
+          },
+        }),
     });
 
     const summaryText = (response.text || '').trim();
@@ -1434,14 +1410,7 @@ Be strictly factual and grounded in current public web information from ${hostna
     }
 
     return groundedPages;
-  } catch (err) {
-    recordAiUsage(db, {
-      operation: 'domain_live_search_grounding',
-      model: GEMINI_MODELS.reasoning,
-      latencyMs: Date.now() - started,
-      status: 'error',
-      errorMessage: err instanceof Error ? err.message : String(err),
-    });
+  } catch {
     return [];
   }
 }
@@ -1759,11 +1728,13 @@ export async function answerQuestionWithRag(
     .join('\n\n');
 
   const ai = getAiClient();
-  const started = Date.now();
-  try {
-    const response = await withGeminiRetry(() =>
+  const { result: response } = await executeGeminiWithModelFallback({
+    db,
+    operation: 'rag_answer_question',
+    task: 'reasoning',
+    invoke: (modelName) =>
       ai.models.generateContent({
-        model: GEMINI_MODELS.reasoning,
+        model: modelName,
         contents: [
           {
             role: 'user',
@@ -1786,37 +1757,18 @@ ${question}`,
             ],
           },
         ],
-      })
-    );
+      }),
+  });
 
-    const tokens = extractUsageTokens(response);
-    recordAiUsage(db, {
-      operation: 'rag_answer_question',
-      model: GEMINI_MODELS.reasoning,
-      ...tokens,
-      latencyMs: Date.now() - started,
-      status: 'ok',
-    });
-
-    return {
-      answer: (response.text || '').trim(),
-      grounded: matches.length > 0,
-      sources: matches.map((m) => ({
-        title: m.pageTitle,
-        url: m.sourceUrl,
-        section: m.section,
-        score: m.score,
-        excerpt: m.content.slice(0, 220),
-      })),
-    };
-  } catch (err) {
-    recordAiUsage(db, {
-      operation: 'rag_answer_question',
-      model: GEMINI_MODELS.reasoning,
-      latencyMs: Date.now() - started,
-      status: 'error',
-      errorMessage: err instanceof Error ? err.message : String(err),
-    });
-    throw err;
-  }
+  return {
+    answer: (response.text || '').trim(),
+    grounded: matches.length > 0,
+    sources: matches.map((m) => ({
+      title: m.pageTitle,
+      url: m.sourceUrl,
+      section: m.section,
+      score: m.score,
+      excerpt: m.content.slice(0, 220),
+    })),
+  };
 }

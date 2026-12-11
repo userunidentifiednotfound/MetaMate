@@ -111,17 +111,24 @@ function roundRectPath(
   h: number,
   r: number
 ) {
-  const radius = Math.min(r, w / 2, h / 2);
+  const safeW = Math.max(0, w);
+  const safeH = Math.max(0, h);
+  const radius = Math.max(0, Math.min(r, safeW / 2, safeH / 2));
   ctx.beginPath();
+  if (safeW === 0 || safeH === 0) {
+    ctx.closePath();
+    return;
+  }
   ctx.moveTo(x + radius, y);
-  ctx.arcTo(x + w, y, x + w, y + h, radius);
-  ctx.arcTo(x + w, y + h, x, y + h, radius);
-  ctx.arcTo(x, y + h, x, y, radius);
-  ctx.arcTo(x, y, x + w, y, radius);
+  ctx.arcTo(x + safeW, y, x + safeW, y + safeH, radius);
+  ctx.arcTo(x + safeW, y + safeH, x, y + safeH, radius);
+  ctx.arcTo(x, y + safeH, x, y, radius);
+  ctx.arcTo(x, y, x + safeW, y, radius);
   ctx.closePath();
 }
 
 function drawMetaMateMark(ctx: CanvasRenderingContext2D, x: number, y: number, size: number, lightBg = false) {
+  if (!(size > 0.5)) return;
   ctx.save();
   roundRectPath(ctx, x, y, size, size, size * 0.24);
   ctx.fillStyle = lightBg ? '#0A0A0A' : '#FFFFFF';
@@ -141,7 +148,7 @@ function drawMetaMateMark(ctx: CanvasRenderingContext2D, x: number, y: number, s
   ctx.stroke();
 
   ctx.beginPath();
-  ctx.arc(x + size * 0.80, y + size * 0.22, size * 0.11, 0, Math.PI * 2);
+  ctx.arc(x + size * 0.80, y + size * 0.22, Math.max(0, size * 0.11), 0, Math.PI * 2);
   ctx.fillStyle = '#FF6B1A';
   ctx.fill();
   ctx.restore();

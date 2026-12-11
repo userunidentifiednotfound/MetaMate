@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
 import {
   Calendar,
   Link2,
@@ -16,6 +17,12 @@ import {
   AlertCircle,
   LogOut,
   Loader2,
+  ExternalLink,
+  Video,
+  Mail,
+  Radio,
+  Globe,
+  Send,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { GoogleSignInButton } from '../../components/GoogleSignInButton';
@@ -23,7 +30,7 @@ import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { MeetingCalendarView } from '../../components/meetings/MeetingCalendarView';
 import { PreMeetingBriefingPanel } from '../../components/meetings/PreMeetingBriefingPanel';
 import type { TestMeetLinkResponse } from '../../services/phase2Api';
-import type { AgentRole, Meeting } from '../../types/metamate';
+import { SPEECH_LANGUAGES, type AgentRole, type Meeting } from '../../types/metamate';
 
 type DashboardFilter =
   | 'All'
@@ -55,6 +62,7 @@ export function MeetingsPage() {
     calendarSyncing,
     lastCalendarSyncAt,
     meetingLogs,
+    emailDispatches,
     scheduleManualMeeting,
     testMeetingLink,
     updateMeetingStatus,
@@ -66,10 +74,13 @@ export function MeetingsPage() {
     syncGoogleCalendarNow,
     disconnectGoogleCalendarFlow,
     toggleCalendarEventAttendance,
+    sendMeetingInvites,
+    sendMeetingReportEmail,
     notify,
   } = useApp();
 
-  // Manual Meeting Form State (All required Phase 2 fields)
+  // Manual Meeting Form State (All required Phase 2 + Scheduling Email + Multi-Language fields)
+  const [meetingMode, setMeetingMode] = useState<'instant_room' | 'google_meet'>('instant_room');
   const [title, setTitle] = useState('');
   const [meetLink, setMeetLink] = useState('');
   const [meetingDate, setMeetingDate] = useState(() => new Date().toISOString().slice(0, 10));
@@ -80,6 +91,11 @@ export function MeetingsPage() {
   });
   const [company, setCompany] = useState('');
   const [companyWebsite, setCompanyWebsite] = useState('');
+  const [contactName, setContactName] = useState('');
+  const [attendeeEmails, setAttendeeEmails] = useState('');
+  const [language, setLanguage] = useState(
+    () => state.agent.preferredLanguage || state.settings.aiLanguage || 'English (US)'
+  );
   const [purpose, setPurpose] = useState('');
   const [agentRole, setAgentRole] = useState<AgentRole>(state.agent.role);
   const [durationMinutes, setDurationMinutes] = useState(30);
@@ -87,6 +103,7 @@ export function MeetingsPage() {
   const [submitting, setSubmitting] = useState(false);
   const [testingLink, setTestingLink] = useState(false);
   const [linkTestResult, setLinkTestResult] = useState<TestMeetLinkResponse | null>(null);
+  const [sendingEmailId, setSendingEmailId] = useState<string | null>(null);
 
   // Dashboard View & Filter State
   const [viewMode, setViewMode] = useState<'list' | 'calendar'>('list');
@@ -100,6 +117,33 @@ export function MeetingsPage() {
   const [confirmDisconnectOpen, setConfirmDisconnectOpen] = useState(false);
   const [confirmEmergencyOpen, setConfirmEmergencyOpen] = useState(false);
   const [meetingToCancel, setMeetingToCancel] = useState<Meeting | null>(null);
+  const [creatingRoom, setCreatingRoom] = useState(false);
+  const navigate = useNavigate();
+
+  const handleStartInstantRoom = async () => {
+    setCreatingRoom(true);
+    try {
+      const res = await fetch('/api/meet-rooms', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          meetingName: 'Live Product Demonstration',
+          agentRole: state.agent.role,
+          voiceName: 'Kore',
+          language: state.agent.preferredLanguage || state.settings.aiLanguage || 'English (US)',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.roomPath) {
+        throw new Error(data.error || 'Unable to start instant meeting room.');
+      }
+      navigate(data.roomPath);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Unable to start instant meeting room.', 'error');
+    } finally {
+      setCreatingRoom(false);
+    }
+  };
 
   const activeSessions = state.meetings.filter((m) => m.status === 'In Progress');
 
@@ -164,7 +208,12 @@ export function MeetingsPage() {
     if (!meetingDate) nextErrors.meetingDate = 'Select a meeting date.';
     if (!startTime) nextErrors.startTime = 'Select a start time.';
     if (!purpose.trim()) nextErrors.purpose = 'Enter the meeting purpose.';
-    if (!/^https:\/\/meet\.google\.com\/([a-z]{3}-[a-z]{4}-[a-z]{3}|lookup\/[a-zA-Z0-9_-]+)$/i.test(meetLink.trim())) {
+    if (
+      meetingMode === 'google_meet' &&
+      !/^https:\/\/meet\.google\.com\/([a-z]{3}-[a-z]{4}-[a-z]{3}|lookup\/[a-zA-Z0-9_-]+)$/i.test(
+        meetLink.trim()
+      )
+    ) {
       nextErrors.meetLink =
         'Enter an approved Google Meet link (https://meet.google.com/xxx-xxxx-xxx).';
     }
@@ -174,25 +223,38 @@ export function MeetingsPage() {
       return;
     }
 
+    const parsedAttendees = attendeeEmails
+      .split(/[,;\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
     setSubmitting(true);
     try {
       const created = await scheduleManualMeeting({
         title: title.trim(),
         company: company.trim(),
         companyWebsite: companyWebsite.trim(),
-        meetLink: meetLink.trim(),
+        contactName: contactName.trim(),
+        contactEmail: parsedAttendees[0] || '',
+        attendees: parsedAttendees,
+        meetLink: meetingMode === 'google_meet' ? meetLink.trim() : '',
+        meetingMode,
         dateTime: `${meetingDate}T${startTime}`,
         timeZone,
         durationMinutes,
         purpose: purpose.trim(),
         agentRole,
+        language,
         focusModule: state.productKnowledge.modules[0]?.name || 'Automated Revenue Routing',
+        sendInviteEmail: true,
       });
       setSelectedMeetingId(created.id);
       setTitle('');
       setMeetLink('');
       setCompany('');
       setCompanyWebsite('');
+      setContactName('');
+      setAttendeeEmails('');
       setPurpose('');
       setLinkTestResult(null);
       setErrors({});
@@ -210,6 +272,8 @@ export function MeetingsPage() {
     setMeetLink('');
     setCompany('');
     setCompanyWebsite('');
+    setContactName('');
+    setAttendeeEmails('');
     setPurpose('');
     setErrors({});
     setLinkTestResult(null);
@@ -259,6 +323,20 @@ export function MeetingsPage() {
               </>
             )}
           </div>
+
+          <button
+            type="button"
+            disabled={creatingRoom}
+            onClick={handleStartInstantRoom}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#FF6B1A] hover:bg-[#E55A0F] disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+          >
+            {creatingRoom ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Video className="w-3.5 h-3.5" />
+            )}
+            <span>Start Instant AI Room</span>
+          </button>
 
           <button
             type="button"
@@ -405,18 +483,47 @@ export function MeetingsPage() {
           )}
         </div>
 
-        {/* Manual Meeting Link Scheduler Form */}
+        {/* Manual Meeting & Auto-Invite Scheduler Form */}
         <div className="lg:col-span-7 bg-white border border-neutral-200 rounded-xl p-6">
-          <div className="flex items-center justify-between gap-2 mb-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
             <div className="flex items-center gap-2">
               <Link2 className="w-4 h-4 text-[#FF6B1A]" />
-              <h3 className="text-base font-bold text-[#0A0A0A]">Schedule Manual Google Meet</h3>
+              <h3 className="text-base font-bold text-[#0A0A0A]">
+                Schedule Meeting &amp; Auto-Send Invites
+              </h3>
             </div>
-            <span className="text-xs text-neutral-500">Approved domain: meet.google.com</span>
+            <div className="inline-flex items-center p-0.5 bg-[#FAFAFA] border border-neutral-200 rounded-lg text-[11px] font-semibold">
+              <button
+                type="button"
+                onClick={() => {
+                  setMeetingMode('instant_room');
+                  setErrors((p) => ({ ...p, meetLink: '' }));
+                }}
+                className={`px-2.5 py-1 rounded-md transition-colors ${
+                  meetingMode === 'instant_room'
+                    ? 'bg-[#0A0A0A] text-white'
+                    : 'text-neutral-600 hover:text-[#0A0A0A]'
+                }`}
+              >
+                MetaMate Instant Room
+              </button>
+              <button
+                type="button"
+                onClick={() => setMeetingMode('google_meet')}
+                className={`px-2.5 py-1 rounded-md transition-colors ${
+                  meetingMode === 'google_meet'
+                    ? 'bg-[#0A0A0A] text-white'
+                    : 'text-neutral-600 hover:text-[#0A0A0A]'
+                }`}
+              >
+                Google Meet URL
+              </button>
+            </div>
           </div>
           <p className="text-xs text-neutral-500 mb-5">
-            Validate any Google Meet URL, generate a pre-meeting briefing, and queue MetaMate for
-            autonomous attendance.
+            {meetingMode === 'instant_room'
+              ? 'Creates a shareable MetaMate Live Room automatically, emails calendar invites to attendees, and syncs directly with the Live Meeting Console.'
+              : 'Validate any Google Meet URL, auto-email meeting invites to attendees, and queue MetaMate for autonomous attendance.'}
           </p>
 
           <form onSubmit={handleScheduleAgent} className="space-y-4" noValidate>
@@ -456,53 +563,90 @@ export function MeetingsPage() {
               </div>
             </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-[#0A0A0A] mb-1.5">
-                Google Meet URL
-              </label>
-              <div className="flex flex-col sm:flex-row gap-2.5">
-                <input
-                  type="url"
-                  value={meetLink}
-                  onChange={(e) => {
-                    setMeetLink(e.target.value);
-                    setLinkTestResult(null);
-                    setErrors((p) => ({ ...p, meetLink: '' }));
-                  }}
-                  placeholder="https://meet.google.com/abc-defg-hij"
-                  className="flex-1 px-3.5 py-2.5 text-sm font-mono bg-white border border-neutral-300 rounded-lg focus:border-[#0A0A0A] focus:outline-none"
-                />
-                <button
-                  type="button"
-                  disabled={testingLink}
-                  onClick={handleTestMeetingLink}
-                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-[#0A0A0A] bg-[#FAFAFA] border border-neutral-300 hover:border-[#0A0A0A] rounded-lg transition-colors whitespace-nowrap shrink-0"
-                >
-                  {testingLink ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <ShieldCheck className="w-3.5 h-3.5" />
-                  )}
-                  <span>Test Meeting Link</span>
-                </button>
-              </div>
-              {errors.meetLink && <p className="text-xs text-red-600 mt-1">{errors.meetLink}</p>}
-              {linkTestResult && (
-                <div
-                  className={`mt-2 p-2.5 rounded-lg border text-xs flex items-start gap-2 ${
-                    linkTestResult.valid && !linkTestResult.duplicateDetected
-                      ? 'bg-[#FAFAFA] border-green-700/30 text-green-800'
-                      : 'bg-red-50 border-red-200 text-red-700'
-                  }`}
-                >
-                  {linkTestResult.valid && !linkTestResult.duplicateDetected ? (
-                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-green-700" />
-                  ) : (
-                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
-                  )}
-                  <span>{linkTestResult.message}</span>
+            {meetingMode === 'google_meet' ? (
+              <div>
+                <label className="block text-xs font-semibold text-[#0A0A0A] mb-1.5">
+                  Google Meet URL
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2.5">
+                  <input
+                    type="url"
+                    value={meetLink}
+                    onChange={(e) => {
+                      setMeetLink(e.target.value);
+                      setLinkTestResult(null);
+                      setErrors((p) => ({ ...p, meetLink: '' }));
+                    }}
+                    placeholder="https://meet.google.com/abc-defg-hij"
+                    className="flex-1 px-3.5 py-2.5 text-sm font-mono bg-white border border-neutral-300 rounded-lg focus:border-[#0A0A0A] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={testingLink}
+                    onClick={handleTestMeetingLink}
+                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-[#0A0A0A] bg-[#FAFAFA] border border-neutral-300 hover:border-[#0A0A0A] rounded-lg transition-colors whitespace-nowrap shrink-0"
+                  >
+                    {testingLink ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                    )}
+                    <span>Test Meeting Link</span>
+                  </button>
                 </div>
-              )}
+                {errors.meetLink && <p className="text-xs text-red-600 mt-1">{errors.meetLink}</p>}
+                {linkTestResult && (
+                  <div
+                    className={`mt-2 p-2.5 rounded-lg border text-xs flex items-start gap-2 ${
+                      linkTestResult.valid && !linkTestResult.duplicateDetected
+                        ? 'bg-[#FAFAFA] border-green-700/30 text-green-800'
+                        : 'bg-red-50 border-red-200 text-red-700'
+                    }`}
+                  >
+                    {linkTestResult.valid && !linkTestResult.duplicateDetected ? (
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-green-700" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                    )}
+                    <span>{linkTestResult.message}</span>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="p-3 bg-[#FAFAFA] border border-neutral-200 rounded-lg text-xs text-neutral-600 flex items-center justify-between gap-3">
+                <span>
+                  A dedicated <span className="font-mono text-[#0A0A0A] font-semibold">/meet/mm-xxxx-xxxx</span> room link will be auto-generated and included in all email invites.
+                </span>
+                <Video className="w-4 h-4 text-[#FF6B1A] shrink-0" />
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-semibold text-[#0A0A0A] mb-1.5">
+                  Primary Contact Name (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={contactName}
+                  onChange={(e) => setContactName(e.target.value)}
+                  placeholder="Priya Nair"
+                  className="w-full px-3.5 py-2.5 text-sm bg-white border border-neutral-300 rounded-lg focus:border-[#0A0A0A] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#0A0A0A] mb-1.5">
+                  Attendee Emails (Auto-Sent Invites &amp; Reports)
+                </label>
+                <input
+                  type="text"
+                  value={attendeeEmails}
+                  onChange={(e) => setAttendeeEmails(e.target.value)}
+                  placeholder="priya@stratos.io, ops@stratos.io"
+                  className="w-full px-3.5 py-2.5 text-sm bg-white border border-neutral-300 rounded-lg focus:border-[#0A0A0A] focus:outline-none"
+                />
+              </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -554,7 +698,7 @@ export function MeetingsPage() {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
               <div>
                 <label className="block text-xs font-semibold text-[#0A0A0A] mb-1.5">
                   Agent Role
@@ -570,6 +714,23 @@ export function MeetingsPage() {
                   <option value="Customer Success Representative">
                     Customer Success Representative
                   </option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#0A0A0A] mb-1.5">
+                  Spoken Language
+                </label>
+                <select
+                  value={language}
+                  onChange={(e) => setLanguage(e.target.value)}
+                  className="w-full px-3 py-2.5 text-sm bg-white border border-neutral-300 rounded-lg focus:border-[#0A0A0A] focus:outline-none"
+                >
+                  {SPEECH_LANGUAGES.map((lang) => (
+                    <option key={lang} value={lang}>
+                      {lang}
+                    </option>
+                  ))}
                 </select>
               </div>
 
@@ -629,7 +790,7 @@ export function MeetingsPage() {
                 className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-[#FF6B1A] hover:bg-[#E55A0F] disabled:opacity-60 rounded-lg transition-colors"
               >
                 {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
-                <span>Schedule Agent</span>
+                <span>Schedule &amp; Send Invites</span>
               </button>
               <button
                 type="button"
@@ -741,8 +902,16 @@ export function MeetingsPage() {
                                 <p className="font-semibold text-[#0A0A0A] leading-snug">
                                   {mtg.title}
                                 </p>
-                                <p className="text-xs text-neutral-600 mt-0.5">
-                                  {mtg.company} · {mtg.agentRole} · {mtg.durationMinutes}m
+                                <p className="text-xs text-neutral-600 mt-0.5 flex flex-wrap items-center gap-x-1.5">
+                                  <span>
+                                    {mtg.company} · {mtg.agentRole} · {mtg.durationMinutes}m
+                                  </span>
+                                  {mtg.language && (
+                                    <span className="inline-flex items-center gap-1 font-mono text-[10px] px-1.5 py-0.5 bg-[#FAFAFA] border border-neutral-200 rounded text-[#0A0A0A]">
+                                      <Globe className="w-2.5 h-2.5 text-[#FF6B1A]" />
+                                      <span>{mtg.language}</span>
+                                    </span>
+                                  )}
                                 </p>
                                 <button
                                   type="button"
@@ -793,7 +962,28 @@ export function MeetingsPage() {
                                 className="py-4 px-5 text-right whitespace-nowrap"
                                 onClick={(e) => e.stopPropagation()}
                               >
-                                <div className="inline-flex items-center gap-1.5">
+                                <div className="inline-flex items-center gap-1.5 flex-wrap justify-end">
+                                  {mtg.status !== 'Cancelled' && mtg.status !== 'Completed' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => navigate(`/dashboard/live-console?meetingId=${encodeURIComponent(mtg.id)}`)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-[#0A0A0A] hover:bg-neutral-800 rounded-md transition-colors"
+                                      title="Open directly in Live Meeting Console"
+                                    >
+                                      <Radio className="w-3 h-3 text-[#FF6B1A]" />
+                                      <span>Console</span>
+                                    </button>
+                                  )}
+
+                                  {mtg.meetLink.startsWith('/meet/') && mtg.status !== 'Cancelled' && (
+                                    <Link
+                                      to={mtg.meetLink}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-[#FF6B1A] hover:bg-[#E55A0F] rounded-md transition-colors"
+                                    >
+                                      <ExternalLink className="w-3 h-3" />
+                                      <span>Open</span>
+                                    </Link>
+                                  )}
                                   {mtg.status === 'In Progress' ? (
                                     <button
                                       type="button"
@@ -803,7 +993,7 @@ export function MeetingsPage() {
                                       <Square className="w-3 h-3" />
                                       <span>Stop</span>
                                     </button>
-                                  ) : mtg.status === 'Scheduled' ? (
+                                  ) : mtg.status === 'Scheduled' && !mtg.meetLink.startsWith('/meet/') ? (
                                     <button
                                       type="button"
                                       onClick={() => launchMeetingSession(mtg.id)}
@@ -813,6 +1003,40 @@ export function MeetingsPage() {
                                       <span>Join</span>
                                     </button>
                                   ) : null}
+
+                                  {mtg.status === 'Completed' ? (
+                                    <button
+                                      type="button"
+                                      disabled={sendingEmailId === mtg.id}
+                                      onClick={async () => {
+                                        setSendingEmailId(mtg.id);
+                                        await sendMeetingReportEmail(mtg.id);
+                                        setSendingEmailId(null);
+                                      }}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold border border-neutral-300 bg-white hover:border-[#0A0A0A] text-[#0A0A0A] rounded-md transition-colors disabled:opacity-50"
+                                      title="Send post-meeting report email to attendees"
+                                    >
+                                      <Send className="w-3 h-3 text-[#FF6B1A]" />
+                                      <span>Email Report</span>
+                                    </button>
+                                  ) : (
+                                    mtg.status !== 'Cancelled' && (
+                                      <button
+                                        type="button"
+                                        disabled={sendingEmailId === mtg.id}
+                                        onClick={async () => {
+                                          setSendingEmailId(mtg.id);
+                                          await sendMeetingInvites(mtg.id);
+                                          setSendingEmailId(null);
+                                        }}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold border border-neutral-300 bg-white hover:border-[#0A0A0A] text-[#0A0A0A] rounded-md transition-colors disabled:opacity-50"
+                                        title="Send calendar invite email to attendees"
+                                      >
+                                        <Mail className="w-3 h-3 text-[#FF6B1A]" />
+                                        <span>Invite</span>
+                                      </button>
+                                    )
+                                  )}
 
                                   <button
                                     type="button"
@@ -897,6 +1121,80 @@ export function MeetingsPage() {
                 </span>
               </div>
             ))}
+          </div>
+        )}
+      </div>
+
+      {/* SECTION 4: AUTOMATED SCHEDULING INVITES & REPORT EMAIL DISPATCHES */}
+      <div className="bg-white border border-neutral-200 rounded-xl overflow-hidden">
+        <div className="px-6 py-4 border-b border-neutral-200 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2">
+            <Mail className="w-4 h-4 text-[#FF6B1A]" />
+            <div>
+              <h3 className="text-base font-bold text-[#0A0A0A]">Automated Email Dispatches</h3>
+              <p className="text-xs text-neutral-500 mt-0.5">
+                Automatic scheduling invites and post-meeting reports sent to respective participants
+              </p>
+            </div>
+          </div>
+          <span className="text-xs font-mono text-neutral-500 tabular-nums">
+            {emailDispatches.length} dispatches
+          </span>
+        </div>
+
+        {emailDispatches.length === 0 ? (
+          <div className="p-8 text-center text-xs text-neutral-500">
+            Schedule a meeting with attendee emails or end a live call to inspect automated email delivery receipts here.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-neutral-200 bg-[#FAFAFA] text-[11px] font-mono uppercase text-neutral-500">
+                  <th className="py-2.5 px-5">Type</th>
+                  <th className="py-2.5 px-3">Subject</th>
+                  <th className="py-2.5 px-3">Recipients</th>
+                  <th className="py-2.5 px-3">Status</th>
+                  <th className="py-2.5 px-5 text-right">Time</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-neutral-200 text-xs">
+                {emailDispatches.slice(0, 15).map((d) => (
+                  <tr key={d.id} className="hover:bg-[#FAFAFA]">
+                    <td className="py-3 px-5 font-mono font-semibold text-[#0A0A0A] whitespace-nowrap">
+                      {d.emailType === 'meeting_report'
+                        ? 'Post-Call Report'
+                        : d.emailType === 'human_alert'
+                          ? 'Human Alert'
+                          : 'Meeting Invite'}
+                    </td>
+                    <td className="py-3 px-3 text-[#0A0A0A] max-w-[280px] truncate" title={d.subject}>
+                      {d.subject}
+                    </td>
+                    <td className="py-3 px-3 font-mono text-neutral-600 max-w-[240px] truncate">
+                      {d.recipients.join(', ')}
+                    </td>
+                    <td className="py-3 px-3 whitespace-nowrap">
+                      <span
+                        className={`font-semibold ${
+                          d.deliveryStatus === 'Sent'
+                            ? 'text-green-700'
+                            : d.deliveryStatus === 'Failed'
+                              ? 'text-red-700'
+                              : 'text-[#FF6B1A]'
+                        }`}
+                        title={d.errorMessage || d.transportMode}
+                      >
+                        {d.deliveryStatus}
+                      </span>
+                    </td>
+                    <td className="py-3 px-5 text-right font-mono text-[11px] text-neutral-400 tabular-nums whitespace-nowrap">
+                      {new Date(d.createdAt).toLocaleTimeString()}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         )}
       </div>

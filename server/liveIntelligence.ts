@@ -1,14 +1,11 @@
 import crypto from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
-  GEMINI_MODELS,
   ThinkingLevel,
   Type,
-  extractUsageTokens,
+  executeGeminiWithModelFallback,
   getAiClient,
   getTtsClient,
-  recordAiUsage,
-  withGeminiRetry,
 } from './geminiClient.ts';
 import { getCompanyProduct, searchProductKnowledgeRag } from './crawlerRag.ts';
 import { createApprovalRequest, getLiveControlState } from './demoEngine.ts';
@@ -163,11 +160,13 @@ export async function transcribeMeetingAudio(
   }
 
   const ai = getAiClient();
-  const started = Date.now();
-  try {
-    const response = await withGeminiRetry(() =>
+  const { result: response } = await executeGeminiWithModelFallback({
+    db,
+    operation: 'live_audio_transcribe',
+    task: 'transcribe',
+    invoke: (modelName) =>
       ai.models.generateContent({
-        model: GEMINI_MODELS.transcribe,
+        model: modelName,
         contents: {
           parts: [
             {
@@ -181,55 +180,36 @@ export async function transcribeMeetingAudio(
             },
           ],
         },
-      })
-    );
+      }),
+  });
 
-    const tokens = extractUsageTokens(response);
-    recordAiUsage(db, {
-      operation: 'live_audio_transcribe',
-      model: GEMINI_MODELS.transcribe,
-      ...tokens,
-      latencyMs: Date.now() - started,
-      status: 'ok',
-    });
-
-    const text = (response.text || '').trim();
-    if (!text) {
-      throw new Error('No intelligible speech was detected in the recorded audio clip.');
-    }
-
-    const isQuestion = /\?$|^(how|what|why|when|where|can|does|do|is|are|will|would|could)\b/i.test(text);
-    const id = `trn-${crypto.randomUUID().slice(0, 8)}`;
-    const createdAt = nowIso();
-    const speaker = (params.speaker || 'Prospect').trim().slice(0, 80);
-
-    db.prepare(
-      `INSERT INTO live_transcripts (id, meeting_id, speaker, speaker_role, text, is_question, source_mode, created_at)
-       VALUES (?, ?, ?, 'prospect', ?, ?, 'audio', ?)`
-    ).run(id, params.meetingId, speaker, text, isQuestion ? 1 : 0, createdAt);
-
-    return {
-      transcript: {
-        id,
-        meetingId: params.meetingId,
-        speaker,
-        speakerRole: 'prospect',
-        text,
-        isQuestion,
-        sourceMode: 'audio',
-        createdAt,
-      },
-    };
-  } catch (err) {
-    recordAiUsage(db, {
-      operation: 'live_audio_transcribe',
-      model: GEMINI_MODELS.transcribe,
-      latencyMs: Date.now() - started,
-      status: 'error',
-      errorMessage: err instanceof Error ? err.message : String(err),
-    });
-    throw err;
+  const text = (response.text || '').trim();
+  if (!text) {
+    throw new Error('No intelligible speech was detected in the recorded audio clip.');
   }
+
+  const isQuestion = /\?$|^(how|what|why|when|where|can|does|do|is|are|will|would|could)\b/i.test(text);
+  const id = `trn-${crypto.randomUUID().slice(0, 8)}`;
+  const createdAt = nowIso();
+  const speaker = (params.speaker || 'Prospect').trim().slice(0, 80);
+
+  db.prepare(
+    `INSERT INTO live_transcripts (id, meeting_id, speaker, speaker_role, text, is_question, source_mode, created_at)
+     VALUES (?, ?, ?, 'prospect', ?, ?, 'audio', ?)`
+  ).run(id, params.meetingId, speaker, text, isQuestion ? 1 : 0, createdAt);
+
+  return {
+    transcript: {
+      id,
+      meetingId: params.meetingId,
+      speaker,
+      speakerRole: 'prospect',
+      text,
+      isQuestion,
+      sourceMode: 'audio',
+      createdAt,
+    },
+  };
 }
 
 export function appendTranscriptTurn(
@@ -325,11 +305,13 @@ export async function analyzeSharedScreenFrame(
     : 'General B2B SaaS product';
 
   const ai = getAiClient();
-  const started = Date.now();
-  try {
-    const response = await withGeminiRetry(() =>
+  const { result: response } = await executeGeminiWithModelFallback({
+    db,
+    operation: 'live_screen_understand',
+    task: 'reasoning',
+    invoke: (modelName) =>
       ai.models.generateContent({
-        model: GEMINI_MODELS.reasoning,
+        model: modelName,
         contents: [
           {
             role: 'user',
@@ -383,75 +365,56 @@ Identify:
             ],
           },
         },
-      })
-    );
+      }),
+  });
 
-    const tokens = extractUsageTokens(response);
-    recordAiUsage(db, {
-      operation: 'live_screen_understand',
-      model: GEMINI_MODELS.reasoning,
-      ...tokens,
-      latencyMs: Date.now() - started,
-      status: 'ok',
-    });
+  const parsed = JSON.parse(response.text || '{}') as {
+    activeApplication: string;
+    pageSummary: string;
+    visibleElements: string[];
+    detectedWorkflow: string;
+    presenterContext: string;
+    productAlignment: string;
+    suggestedTalkingPoint: string;
+  };
 
-    const parsed = JSON.parse(response.text || '{}') as {
-      activeApplication: string;
-      pageSummary: string;
-      visibleElements: string[];
-      detectedWorkflow: string;
-      presenterContext: string;
-      productAlignment: string;
-      suggestedTalkingPoint: string;
-    };
+  const id = `scr-${crypto.randomUUID().slice(0, 8)}`;
+  const createdAt = nowIso();
+  const changePercent = Number((params.changePercent || 0).toFixed(1));
 
-    const id = `scr-${crypto.randomUUID().slice(0, 8)}`;
-    const createdAt = nowIso();
-    const changePercent = Number((params.changePercent || 0).toFixed(1));
+  db.prepare(
+    `INSERT INTO screen_analyses (
+      id, meeting_id, change_percent, active_application, page_summary,
+      visible_elements_json, detected_workflow, presenter_context,
+      product_alignment, suggested_talking_point, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id,
+    params.meetingId,
+    changePercent,
+    parsed.activeApplication,
+    parsed.pageSummary,
+    JSON.stringify(parsed.visibleElements || []),
+    parsed.detectedWorkflow,
+    parsed.presenterContext,
+    parsed.productAlignment,
+    parsed.suggestedTalkingPoint,
+    createdAt
+  );
 
-    db.prepare(
-      `INSERT INTO screen_analyses (
-        id, meeting_id, change_percent, active_application, page_summary,
-        visible_elements_json, detected_workflow, presenter_context,
-        product_alignment, suggested_talking_point, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      id,
-      params.meetingId,
-      changePercent,
-      parsed.activeApplication,
-      parsed.pageSummary,
-      JSON.stringify(parsed.visibleElements || []),
-      parsed.detectedWorkflow,
-      parsed.presenterContext,
-      parsed.productAlignment,
-      parsed.suggestedTalkingPoint,
-      createdAt
-    );
-
-    return {
-      id,
-      meetingId: params.meetingId,
-      changePercent,
-      activeApplication: parsed.activeApplication,
-      pageSummary: parsed.pageSummary,
-      visibleElements: parsed.visibleElements || [],
-      detectedWorkflow: parsed.detectedWorkflow,
-      presenterContext: parsed.presenterContext,
-      productAlignment: parsed.productAlignment,
-      suggestedTalkingPoint: parsed.suggestedTalkingPoint,
-      createdAt,
-    };
-  } catch (err) {
-    recordAiUsage(db, {
-      operation: 'live_screen_understand',
-      model: GEMINI_MODELS.reasoning,
-      latencyMs: Date.now() - started,
-      status: 'error',
-      errorMessage: err instanceof Error ? err.message : String(err),
-    });
-    throw err;
-  }
+  return {
+    id,
+    meetingId: params.meetingId,
+    changePercent,
+    activeApplication: parsed.activeApplication,
+    pageSummary: parsed.pageSummary,
+    visibleElements: parsed.visibleElements || [],
+    detectedWorkflow: parsed.detectedWorkflow,
+    presenterContext: parsed.presenterContext,
+    productAlignment: parsed.productAlignment,
+    suggestedTalkingPoint: parsed.suggestedTalkingPoint,
+    createdAt,
+  };
 }
 
 export function getLatestScreenAnalysis(db: DatabaseSync, meetingId: string) {
@@ -503,10 +466,13 @@ export async function synthesizeNaturalVoice(
 
   const ttsAi = getTtsClient();
   const started = Date.now();
-  try {
-    const response = await withGeminiRetry(() =>
-      ttsAi.models.generateContent({
-        model: GEMINI_MODELS.tts,
+  const { result: ttsAudio } = await executeGeminiWithModelFallback({
+    db,
+    operation: 'live_voice_tts',
+    task: 'tts',
+    invoke: async (modelName) => {
+      const response = await ttsAi.models.generateContent({
+        model: modelName,
         contents: [
           {
             role: 'user',
@@ -528,40 +494,47 @@ export async function synthesizeNaturalVoice(
             },
           },
         },
-      })
-    );
+      });
+      const part = response.candidates?.[0]?.content?.parts?.[0];
+      const base64Audio = part?.inlineData?.data;
+      const rawMime = part?.inlineData?.mimeType || 'audio/wav';
+      if (!base64Audio) {
+        throw new Error('Voice synthesis completed without returning audio data.');
+      }
+      if (rawMime.toLowerCase().includes('l16') || rawMime.toLowerCase().includes('pcm')) {
+        const pcm = Buffer.from(base64Audio, 'base64');
+        const wavHdr = Buffer.alloc(44);
+        wavHdr.write('RIFF', 0);
+        wavHdr.writeUInt32LE(36 + pcm.length, 4);
+        wavHdr.write('WAVE', 8);
+        wavHdr.write('fmt ', 12);
+        wavHdr.writeUInt32LE(16, 16);
+        wavHdr.writeUInt16LE(1, 20);
+        wavHdr.writeUInt16LE(1, 22);
+        wavHdr.writeUInt32LE(24000, 24);
+        wavHdr.writeUInt32LE(48000, 28);
+        wavHdr.writeUInt16LE(2, 32);
+        wavHdr.writeUInt16LE(16, 34);
+        wavHdr.write('data', 36);
+        wavHdr.writeUInt32LE(pcm.length, 40);
+        return {
+          audioBase64: Buffer.concat([wavHdr, pcm]).toString('base64'),
+          mimeType: 'audio/wav',
+        };
+      }
+      return {
+        audioBase64: base64Audio,
+        mimeType: rawMime,
+      };
+    },
+  });
 
-    const latencyMs = Date.now() - started;
-    const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-    if (!base64Audio) {
-      throw new Error('Voice synthesis completed without returning audio data.');
-    }
-
-    const tokens = extractUsageTokens(response);
-    recordAiUsage(db, {
-      operation: 'live_voice_tts',
-      model: GEMINI_MODELS.tts,
-      ...tokens,
-      latencyMs,
-      status: 'ok',
-    });
-
-    return {
-      audioBase64: base64Audio,
-      mimeType: 'audio/wav',
-      voiceName: voiceSpec.voiceName,
-      latencyMs,
-    };
-  } catch (err) {
-    recordAiUsage(db, {
-      operation: 'live_voice_tts',
-      model: GEMINI_MODELS.tts,
-      latencyMs: Date.now() - started,
-      status: 'error',
-      errorMessage: err instanceof Error ? err.message : String(err),
-    });
-    throw err;
-  }
+  return {
+    audioBase64: ttsAudio.audioBase64,
+    mimeType: ttsAudio.mimeType,
+    voiceName: voiceSpec.voiceName,
+    latencyMs: Date.now() - started,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -631,10 +604,13 @@ export async function runConversationalBrain(
 
   const ai = getAiClient();
   const started = Date.now();
-  try {
-    const response = await withGeminiRetry(() =>
+  const { result: response } = await executeGeminiWithModelFallback({
+    db,
+    operation: 'conversational_brain',
+    task: 'reasoning',
+    invoke: (modelName) =>
       ai.models.generateContent({
-        model: GEMINI_MODELS.reasoning,
+        model: modelName,
         contents: [
           {
             role: 'user',
@@ -711,118 +687,100 @@ LATEST PROSPECT UTTERANCE:
             ],
           },
         },
-      })
-    );
+      }),
+  });
 
-    const tokens = extractUsageTokens(response);
-    const latencyMs = Date.now() - started;
-    recordAiUsage(db, {
-      operation: 'conversational_brain',
-      model: GEMINI_MODELS.reasoning,
-      ...tokens,
-      latencyMs,
-      status: 'ok',
-    });
+  const latencyMs = Date.now() - started;
 
-    const parsed = JSON.parse(response.text || '{}') as {
-      topicBeingDiscussed: string;
-      prospectQuestion: string;
-      isDirectQuestion: boolean;
-      shouldRespondNow: boolean;
-      verbalResponse: string;
-      recommendedDemoAction: string;
-      followUpQuestion: string;
-      buyingSignals: string[];
-      objectionsDetected: string[];
-      requiresHumanApproval: boolean;
-      approvalCategory: string;
-      approvalSummary: string;
-    };
+  const parsed = JSON.parse(response.text || '{}') as {
+    topicBeingDiscussed: string;
+    prospectQuestion: string;
+    isDirectQuestion: boolean;
+    shouldRespondNow: boolean;
+    verbalResponse: string;
+    recommendedDemoAction: string;
+    followUpQuestion: string;
+    buyingSignals: string[];
+    objectionsDetected: string[];
+    requiresHumanApproval: boolean;
+    approvalCategory: string;
+    approvalSummary: string;
+  };
 
-    // Server-side safety net: always trigger HITL approval gate for consequential commercial/account requests
-    const triggeredByPolicy = CONSEQUENTIAL_TRIGGER_REGEX.test(params.utterance);
-    const requiresApproval = Boolean(parsed.requiresHumanApproval || triggeredByPolicy);
-    const approvalCategory = requiresApproval
-      ? parsed.approvalCategory && parsed.approvalCategory !== 'None'
-        ? parsed.approvalCategory
-        : 'Commercial / Commitment Gate'
-      : 'None';
+  // Server-side safety net: always trigger HITL approval gate for consequential commercial/account requests
+  const triggeredByPolicy = CONSEQUENTIAL_TRIGGER_REGEX.test(params.utterance);
+  const requiresApproval = Boolean(parsed.requiresHumanApproval || triggeredByPolicy);
+  const approvalCategory = requiresApproval
+    ? parsed.approvalCategory && parsed.approvalCategory !== 'None'
+      ? parsed.approvalCategory
+      : 'Commercial / Commitment Gate'
+    : 'None';
 
-    let approvalItem = null;
-    if (requiresApproval) {
-      approvalItem = createApprovalRequest(db, {
-        meetingId: params.meetingId,
-        category: approvalCategory,
-        summary:
-          parsed.approvalSummary ||
-          `Prospect requested a consequential action requiring human review: "${params.utterance.slice(0, 140)}"`,
-        proposedResponse: parsed.verbalResponse,
-        requestedByRole: roleKey,
-      });
-      params.broadcast?.('approval:created', approvalItem);
-    }
-
-    const agentTurn = appendTranscriptTurn(db, {
+  let approvalItem = null;
+  if (requiresApproval) {
+    approvalItem = createApprovalRequest(db, {
       meetingId: params.meetingId,
-      speaker: `MetaMate (${roleKey})`,
-      speakerRole: 'agent',
-      text: parsed.verbalResponse,
-      sourceMode: 'brain',
+      category: approvalCategory,
+      summary:
+        parsed.approvalSummary ||
+        `Prospect requested a consequential action requiring human review: "${params.utterance.slice(0, 140)}"`,
+      proposedResponse: parsed.verbalResponse,
+      requestedByRole: roleKey,
     });
-    params.broadcast?.('live:transcript', agentTurn);
-
-    const decisionRecord = {
-      id: `brn-${crypto.randomUUID().slice(0, 8)}`,
-      meetingId: params.meetingId,
-      companyId: company.id,
-      companyName: company.profile.productName,
-      role: roleKey,
-      selfSellingMode: Boolean(params.selfSellingMode),
-      latencyMs,
-      createdAt: nowIso(),
-      ...parsed,
-      requiresHumanApproval: requiresApproval,
-      approvalCategory,
-      approvalRequestId: approvalItem ? approvalItem.id : null,
-      ragSources: ragMatches.map((m) => ({
-        title: m.pageTitle,
-        url: m.sourceUrl,
-        section: m.section,
-        score: m.score,
-      })),
-    };
-
-    db.prepare(
-      `INSERT INTO brain_decisions (id, meeting_id, company_id, role, input_text, decision_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      decisionRecord.id,
-      params.meetingId,
-      company.id,
-      roleKey,
-      params.utterance,
-      JSON.stringify(decisionRecord),
-      decisionRecord.createdAt
-    );
-
-    params.broadcast?.('live:brain_decision', decisionRecord);
-
-    return {
-      blocked: false,
-      decision: decisionRecord,
-      agentTurn,
-      approvalRequest: approvalItem,
-    };
-  } catch (err) {
-    recordAiUsage(db, {
-      operation: 'conversational_brain',
-      model: GEMINI_MODELS.reasoning,
-      latencyMs: Date.now() - started,
-      status: 'error',
-      errorMessage: err instanceof Error ? err.message : String(err),
-    });
-    throw err;
+    params.broadcast?.('approval:created', approvalItem);
   }
+
+  const agentTurn = appendTranscriptTurn(db, {
+    meetingId: params.meetingId,
+    speaker: `MetaMate (${roleKey})`,
+    speakerRole: 'agent',
+    text: parsed.verbalResponse,
+    sourceMode: 'brain',
+  });
+  params.broadcast?.('live:transcript', agentTurn);
+
+  const decisionRecord = {
+    id: `brn-${crypto.randomUUID().slice(0, 8)}`,
+    meetingId: params.meetingId,
+    companyId: company.id,
+    companyName: company.profile.productName,
+    role: roleKey,
+    selfSellingMode: Boolean(params.selfSellingMode),
+    latencyMs,
+    createdAt: nowIso(),
+    ...parsed,
+    requiresHumanApproval: requiresApproval,
+    approvalCategory,
+    approvalRequestId: approvalItem ? approvalItem.id : null,
+    ragSources: ragMatches.map((m) => ({
+      title: m.pageTitle,
+      url: m.sourceUrl,
+      section: m.section,
+      score: m.score,
+    })),
+  };
+
+  db.prepare(
+    `INSERT INTO brain_decisions (id, meeting_id, company_id, role, input_text, decision_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    decisionRecord.id,
+    params.meetingId,
+    company.id,
+    roleKey,
+    params.utterance,
+    JSON.stringify(decisionRecord),
+    decisionRecord.createdAt
+  );
+
+  params.broadcast?.('live:brain_decision', decisionRecord);
+
+  return {
+    blocked: false,
+    decision: decisionRecord,
+    agentTurn,
+    approvalRequest: approvalItem,
+  };
 }
 
 export function listRecentBrainDecisions(db: DatabaseSync, meetingId: string, limit = 15) {
@@ -856,11 +814,13 @@ export async function analyzeWorkspaceSalesIntelligence(
     .all() as Array<Record<string, unknown>>;
 
   const ai = getAiClient();
-  const started = Date.now();
-  try {
-    const response = await withGeminiRetry(() =>
+  const { result: response } = await executeGeminiWithModelFallback({
+    db,
+    operation: 'sales_intelligence_analyze',
+    task: 'reasoning',
+    invoke: (modelName) =>
       ai.models.generateContent({
-        model: GEMINI_MODELS.reasoning,
+        model: modelName,
         contents: [
           {
             role: 'user',
@@ -956,42 +916,23 @@ Return concrete, data-grounded intelligence covering executive summary, buying s
             ],
           },
         },
-      })
-    );
+      }),
+  });
 
-    const tokens = extractUsageTokens(response);
-    recordAiUsage(db, {
-      operation: 'sales_intelligence_analyze',
-      model: GEMINI_MODELS.reasoning,
-      ...tokens,
-      latencyMs: Date.now() - started,
-      status: 'ok',
-    });
+  const parsed = JSON.parse(response.text || '{}');
+  const result = {
+    id: `si-${crypto.randomUUID().slice(0, 8)}`,
+    generatedAt: nowIso(),
+    ...parsed,
+  };
 
-    const parsed = JSON.parse(response.text || '{}');
-    const result = {
-      id: `si-${crypto.randomUUID().slice(0, 8)}`,
-      generatedAt: nowIso(),
-      ...parsed,
-    };
+  db.prepare('INSERT INTO sales_intelligence_runs (id, analysis_json, created_at) VALUES (?, ?, ?)').run(
+    result.id,
+    JSON.stringify(result),
+    result.generatedAt
+  );
 
-    db.prepare('INSERT INTO sales_intelligence_runs (id, analysis_json, created_at) VALUES (?, ?, ?)').run(
-      result.id,
-      JSON.stringify(result),
-      result.generatedAt
-    );
-
-    return result;
-  } catch (err) {
-    recordAiUsage(db, {
-      operation: 'sales_intelligence_analyze',
-      model: GEMINI_MODELS.reasoning,
-      latencyMs: Date.now() - started,
-      status: 'error',
-      errorMessage: err instanceof Error ? err.message : String(err),
-    });
-    throw err;
-  }
+  return result;
 }
 
 export function getLatestSalesIntelligence(db: DatabaseSync) {

@@ -149,6 +149,226 @@ const MEET_AUDIO_VIDEO_BRIDGE_INIT_SCRIPT = `
     return cloned;
   }
 
+  let currentSpeechEnergy = 0;
+  let lastSpeechAt = 0;
+  let virtualCamCanvas = null;
+  let virtualCamStream = null;
+  let virtualCamTimer = null;
+
+  function ensureVirtualCameraPipeline() {
+    if (virtualCamStream && virtualCamStream.getVideoTracks()[0]?.readyState === 'live') {
+      return virtualCamStream.getVideoTracks()[0].clone();
+    }
+    virtualCamCanvas = document.createElement('canvas');
+    virtualCamCanvas.width = 640;
+    virtualCamCanvas.height = 360;
+    const ctx = virtualCamCanvas.getContext('2d');
+    let phase = 0;
+    let blinkTimer = 0;
+    let smoothMouth = 0;
+
+    const drawFrame = () => {
+      if (!ctx || !virtualCamCanvas) return;
+      phase += 0.042;
+      blinkTimer = (blinkTimer + 1) % 92;
+      const isBlinking = blinkTimer > 87;
+      const isSpeakingNow = activeSources.length > 0 || (Date.now() - lastSpeechAt < 260);
+      const targetMouth = isSpeakingNow
+        ? Math.min(1, Math.max(0.18, currentSpeechEnergy * 1.45 + 0.28 * Math.abs(Math.sin(phase * 4.4))))
+        : 0;
+      smoothMouth += (targetMouth - smoothMouth) * 0.42;
+
+      const w = 640;
+      const h = 360;
+      // Studio backdrop
+      const bg = ctx.createLinearGradient(0, 0, w, h);
+      bg.addColorStop(0, '#171920');
+      bg.addColorStop(1, '#232632');
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, w, h);
+
+      // Right architectural walnut wood panel + warm recessed LED accent
+      ctx.fillStyle = '#3b291e';
+      ctx.fillRect(w * 0.64, 0, w * 0.36, h);
+      for (let sx = w * 0.65; sx < w; sx += 18) {
+        ctx.fillStyle = 'rgba(20,12,8,0.42)';
+        ctx.fillRect(sx, 0, 4, h);
+      }
+      ctx.fillStyle = '#ff8e47';
+      ctx.fillRect(w * 0.635, 16, 4, h - 32);
+
+      // Warm rim spotlight behind presenter
+      const glow = ctx.createRadialGradient(w * 0.5, h * 0.44, 15, w * 0.5, h * 0.44, 210);
+      glow.addColorStop(0, 'rgba(255, 142, 71, 0.24)');
+      glow.addColorStop(1, 'rgba(255, 142, 71, 0)');
+      ctx.fillStyle = glow;
+      ctx.fillRect(0, 0, w, h);
+
+      const bob = Math.sin(phase * 0.9) * 2.5;
+      const swayX = isSpeakingNow ? Math.sin(phase * 1.4) * 3.5 : Math.sin(phase * 0.5) * 1.5;
+      const cx = w * 0.5 + swayX;
+      const headY = h * 0.41 + bob;
+
+      // Back flowing hair silhouette
+      ctx.fillStyle = '#2d1c14';
+      ctx.beginPath();
+      ctx.ellipse(cx, headY + 34, 86, 118, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Structured executive navy-slate blazer shoulders
+      const blazerGrad = ctx.createLinearGradient(cx - 125, headY + 95, cx + 125, h);
+      blazerGrad.addColorStop(0, '#2c323e');
+      blazerGrad.addColorStop(1, '#181b22');
+      ctx.fillStyle = blazerGrad;
+      ctx.beginPath();
+      ctx.moveTo(cx - 135, h + 10);
+      ctx.quadraticCurveTo(cx - 120, headY + 112, cx - 42, headY + 95);
+      ctx.lineTo(cx + 42, headY + 95);
+      ctx.quadraticCurveTo(cx + 120, headY + 112, cx + 135, h + 10);
+      ctx.closePath();
+      ctx.fill();
+
+      // Ivory silk blouse V-neck + neck
+      ctx.fillStyle = '#f4efe9';
+      ctx.beginPath();
+      ctx.moveTo(cx - 34, headY + 95);
+      ctx.lineTo(cx, headY + 162);
+      ctx.lineTo(cx + 34, headY + 95);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#dfb094';
+      ctx.fillRect(cx - 21, headY + 46, 42, 62);
+
+      // Gold pendant accent
+      ctx.strokeStyle = '#e6b96c';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(cx, headY + 92, 24, 0.25, Math.PI - 0.25);
+      ctx.stroke();
+
+      // Sculpted oval face with radial skin shading
+      const faceGrad = ctx.createRadialGradient(cx - 12, headY - 12, 8, cx, headY, 74);
+      faceGrad.addColorStop(0, '#f3cbb2');
+      faceGrad.addColorStop(0.7, '#e2b194');
+      faceGrad.addColorStop(1, '#c99377');
+      ctx.fillStyle = faceGrad;
+      ctx.beginPath();
+      ctx.ellipse(cx, headY, 55, 69, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Soft cheek warmth
+      ctx.fillStyle = 'rgba(214, 112, 102, 0.20)';
+      ctx.beginPath();
+      ctx.ellipse(cx - 28, headY + 12, 14, 9, 0, 0, Math.PI * 2);
+      ctx.ellipse(cx + 28, headY + 12, 14, 9, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Expressive eyes + blinking eyelids
+      for (const side of [-1, 1]) {
+        const ex = cx + side * 21;
+        const ey = headY - 8;
+        if (isBlinking) {
+          ctx.strokeStyle = '#261710';
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.arc(ex, ey + 1, 9, 0.15, Math.PI - 0.15);
+          ctx.stroke();
+        } else {
+          ctx.fillStyle = '#f8f5f1';
+          ctx.beginPath();
+          ctx.ellipse(ex, ey, 9.5, 6.2, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#754824';
+          ctx.beginPath();
+          ctx.arc(ex, ey, 4.8, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#09090b';
+          ctx.beginPath();
+          ctx.arc(ex, ey, 2.3, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(ex - 1.6, ey - 1.5, 1.3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        // Arched brow
+        ctx.strokeStyle = '#2a1a12';
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.moveTo(ex - 12 * side, ey - 13 - smoothMouth * 2.5);
+        ctx.quadraticCurveTo(ex, ey - 17 - smoothMouth * 3, ex + 12 * side, ey - 11);
+        ctx.stroke();
+      }
+
+      // Delicate nose contour
+      ctx.strokeStyle = 'rgba(155, 102, 78, 0.45)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(cx, headY - 6);
+      ctx.lineTo(cx - 2, headY + 14);
+      ctx.lineTo(cx + 3, headY + 16);
+      ctx.stroke();
+
+      // Articulated lip-synced mouth
+      const my = headY + 34;
+      const openH = smoothMouth * 9.5;
+      if (openH > 1.2) {
+        ctx.fillStyle = '#3c1317';
+        ctx.beginPath();
+        ctx.ellipse(cx, my + openH * 0.35, 13.5, openH * 0.72, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#f7f3ed';
+        ctx.fillRect(cx - 8, my - 1, 16, Math.min(3.5, openH * 0.45));
+      }
+      ctx.strokeStyle = '#be5d58';
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.moveTo(cx - 15, my);
+      ctx.quadraticCurveTo(cx, my - 3.5, cx + 15, my);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(cx - 13, my + 1);
+      ctx.quadraticCurveTo(cx, my + 4.5 + openH * 0.9, cx + 13, my + 1);
+      ctx.stroke();
+
+      // Side-swept executive chestnut hair locks framing face
+      const hairGrad = ctx.createLinearGradient(cx - 75, headY - 82, cx + 75, headY + 95);
+      hairGrad.addColorStop(0, '#3a2419');
+      hairGrad.addColorStop(0.5, '#4b3022');
+      hairGrad.addColorStop(1, '#241610');
+      ctx.fillStyle = hairGrad;
+      ctx.beginPath();
+      ctx.moveTo(cx - 58, headY - 20);
+      ctx.quadraticCurveTo(cx - 48, headY - 86, cx + 14, headY - 82);
+      ctx.quadraticCurveTo(cx + 76, headY - 68, cx + 72, headY + 40);
+      ctx.quadraticCurveTo(cx + 58, headY + 98, cx + 44, headY + 110);
+      ctx.quadraticCurveTo(cx + 52, headY + 25, cx + 48, headY - 26);
+      ctx.quadraticCurveTo(cx + 4, headY - 52, cx - 44, headY - 32);
+      ctx.quadraticCurveTo(cx - 58, headY + 22, cx - 46, headY + 104);
+      ctx.quadraticCurveTo(cx - 74, headY + 70, cx - 64, headY - 6);
+      ctx.closePath();
+      ctx.fill();
+
+      // Clean broadcast nameplate + speaking bars
+      ctx.fillStyle = 'rgba(10, 10, 14, 0.72)';
+      ctx.fillRect(14, h - 42, 224, 28);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 13px sans-serif';
+      ctx.fillText('MetaMate AI Presenter', 24, h - 24);
+      for (let b = 0; b < 4; b++) {
+        const bh = isSpeakingNow ? Math.max(4, Math.round((0.35 + smoothMouth * 0.65) * (8 + (b % 2) * 6))) : 3;
+        ctx.fillStyle = isSpeakingNow ? '#ff6b1a' : '#6b7280';
+        ctx.fillRect(190 + b * 7, h - 22 - bh / 2, 4, bh);
+      }
+    };
+
+    drawFrame();
+    virtualCamTimer = window.setInterval(drawFrame, 42);
+    virtualCamStream = virtualCamCanvas.captureStream(24);
+    return virtualCamStream.getVideoTracks()[0].clone();
+  }
+
   // Expose function for Node server to inject Gemini Live 24kHz PCM directly into Meet microphone
   window.__metamatePlayPcm24k = (base64Pcm) => {
     try {
@@ -166,9 +386,14 @@ const MEET_AUDIO_VIDEO_BRIDGE_INIT_SCRIPT = `
       const samples = Math.floor(len / 2);
       if (samples === 0) return;
       const floats = new Float32Array(samples);
+      let sumSq = 0;
       for (let i = 0; i < samples; i++) {
-        floats[i] = view.getInt16(i * 2, true) / 32768;
+        const s = view.getInt16(i * 2, true) / 32768;
+        floats[i] = s;
+        sumSq += s * s;
       }
+      currentSpeechEnergy = Math.min(1, Math.sqrt(sumSq / samples) * 3.8);
+      lastSpeechAt = Date.now();
       const buf = outCtx.createBuffer(1, samples, 24000);
       buf.getChannelData(0).set(floats);
       const src = outCtx.createBufferSource();
@@ -184,6 +409,7 @@ const MEET_AUDIO_VIDEO_BRIDGE_INIT_SCRIPT = `
       activeSources.push(src);
       src.onended = () => {
         activeSources = activeSources.filter((s) => s !== src);
+        if (activeSources.length === 0) currentSpeechEnergy = 0;
       };
     } catch {}
   };
@@ -193,25 +419,32 @@ const MEET_AUDIO_VIDEO_BRIDGE_INIT_SCRIPT = `
       try { src.stop(); } catch {}
     }
     activeSources = [];
+    currentSpeechEnergy = 0;
     if (outCtx) nextPlayTime = outCtx.currentTime;
   };
 
-  // Override getUserMedia so Google Meet uses our real WebAudio virtual mic track
+  // Override getUserMedia so Google Meet receives BOTH our live WebAudio mic AND animated 3D female presenter camera!
   if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
     const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
     navigator.mediaDevices.getUserMedia = async (constraints) => {
       const wantsAudio = Boolean(constraints && constraints.audio);
       const wantsVideo = Boolean(constraints && constraints.video);
-      if (!wantsAudio) {
+      if (!wantsAudio && !wantsVideo) {
         return origGetUserMedia(constraints);
       }
-      const audioTrack = ensureOutgoingMicPipeline();
-      const tracks = [audioTrack];
+      const tracks = [];
+      if (wantsAudio) {
+        tracks.push(ensureOutgoingMicPipeline());
+      }
       if (wantsVideo) {
         try {
-          const vidStream = await origGetUserMedia({ video: constraints.video, audio: false });
-          for (const vt of vidStream.getVideoTracks()) tracks.push(vt);
-        } catch {}
+          tracks.push(ensureVirtualCameraPipeline());
+        } catch {
+          try {
+            const vidStream = await origGetUserMedia({ video: constraints.video, audio: false });
+            for (const vt of vidStream.getVideoTracks()) tracks.push(vt);
+          } catch {}
+        }
       }
       return new MediaStream(tracks);
     };
@@ -536,19 +769,7 @@ export class PlaywrightGoogleMeetBot {
       }
     }
 
-    // Turn camera OFF while keeping our virtual microphone ON so MetaMate can speak
-    const camOffSelectors = [
-      'button[aria-label*="Turn off camera" i]',
-      'div[role="button"][aria-label*="Turn off camera" i]',
-    ];
-    for (const sel of camOffSelectors) {
-      const camBtn = this.page.locator(sel).first();
-      if ((await camBtn.count()) > 0 && (await camBtn.isVisible().catch(() => false))) {
-        await camBtn.click().catch(() => {});
-        await this.delay(400);
-        break;
-      }
-    }
+    // Keep our animated virtual presenter camera ON along with the virtual microphone!
 
     // Fast-path: If bot profile is ALREADY signed into a Google account, "Join now" or "Ask to join" is immediately ready without guest input!
     const joinBtn = this.page

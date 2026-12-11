@@ -1,21 +1,25 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
 import {
   Activity,
   AlertTriangle,
   Bot,
   Check,
+  CheckCircle2,
   Copy,
+  Cpu,
   ExternalLink,
   FileText,
   Globe,
   Loader2,
+  Mail,
   MessageSquare,
   Mic,
   MicOff,
   Monitor,
   MonitorOff,
   Pause,
+  PhoneCall,
   PhoneOff,
   Play,
   Presentation,
@@ -30,11 +34,15 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { FemalePresenter3D } from '../components/meeting/FemalePresenter3D';
+import { SPEECH_LANGUAGES, type EmailDispatchRecord, type HumanJoinRequestRecord, type SpecialistAgentState } from '../types/metamate';
+import { evaluateMeetRouteGuestMode } from '../utils/guestRoomGuard';
 
 interface ParticipantInfo {
   peerId: string;
   displayName: string;
   isHost: boolean;
+  isHumanSpecialist?: boolean;
   isAi: boolean;
   micOn: boolean;
   camOn: boolean;
@@ -137,6 +145,7 @@ interface RoomSnapshot {
   companyName: string;
   role: string;
   voiceName: string;
+  language?: string;
   status: string;
   aiAdmissionStatus: string;
   geminiStatus: string;
@@ -150,6 +159,8 @@ interface RoomSnapshot {
   currentDemoModule: string;
   participants: ParticipantInfo[];
   aiParticipant: AiParticipantInfo;
+  specialistAgent?: SpecialistAgentState | null;
+  humanRequests?: HumanJoinRequestRecord[];
   transcripts: TranscriptEntry[];
   ragSources: RagCitation[];
   latestScreen: ScreenSummary | null;
@@ -157,6 +168,10 @@ interface RoomSnapshot {
   crawlingDomain?: string | null;
   learnedCompanies?: LearnedCompanySnapshot[];
   chatMessages: ChatEntry[];
+  endedBy?: string | null;
+  endedAt?: string | null;
+  endReason?: string | null;
+  shareUrl?: string;
 }
 
 interface FinalReport {
@@ -217,6 +232,12 @@ function RemoteVideoTile({ stream, label }: { stream: MediaStream; label: string
 
 export function MeetRoomPage() {
   const { roomCode = '' } = useParams();
+  const [searchParams] = useSearchParams();
+  const guestEval = evaluateMeetRouteGuestMode(window.location.pathname, window.location.search);
+  const isExternalGuest = guestEval.isExternalGuest;
+  const inviteToken = searchParams.get('invite') || '';
+  const isHumanSpecialistRole = searchParams.get('role') === 'human_agent';
+  const presetSpecialistName = searchParams.get('name');
   const { notify, state } = useApp();
 
   const [loadingRoom, setLoadingRoom] = useState(true);
@@ -225,13 +246,17 @@ export function MeetRoomPage() {
 
   // Pre-join lobby state
   const [joined, setJoined] = useState(false);
-  const [displayName, setDisplayName] = useState(state.settings.fullName || 'Meeting Host');
+  const [joining, setJoining] = useState(false);
+  const [joinError, setJoinError] = useState<string | null>(null);
+  const [displayName, setDisplayName] = useState(
+    presetSpecialistName || state.settings.fullName || (isHumanSpecialistRole ? 'Human Specialist' : 'Meeting Host')
+  );
   const [micOn, setMicOn] = useState(true);
   const [camOn, setCamOn] = useState(false);
   const [screenSharing, setScreenSharing] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
 
-  // Live audio / transcript / chat / report state
+  // Live audio / transcript / chat / report / email / tab-close state
   const [myPeerId, setMyPeerId] = useState<string | null>(null);
   const [localRms, setLocalRms] = useState(0);
   const [aiSpeakingNow, setAiSpeakingNow] = useState(false);
@@ -242,8 +267,12 @@ export function MeetRoomPage() {
   const [remoteStreams, setRemoteStreams] = useState<Record<string, { stream: MediaStream; name: string }>>({});
   const [isGeneratingReport, setIsGeneratingReport] = useState(false);
   const [finalReport, setFinalReport] = useState<FinalReport | null>(null);
+  const [emailedReportDispatch, setEmailedReportDispatch] = useState<EmailDispatchRecord | null>(null);
+  const [clientCallEnded, setClientCallEnded] = useState(false);
+  const [tabCloseAttempted, setTabCloseAttempted] = useState(false);
   const [domainInput, setDomainInput] = useState('');
   const [showDomainBar, setShowDomainBar] = useState(false);
+  const closeFallbackTimerRef = useRef<number | null>(null);
 
   // Refs
   const wsRef = useRef<WebSocket | null>(null);
@@ -255,42 +284,70 @@ export function MeetRoomPage() {
   const prevScreenPixelsRef = useRef<Uint8ClampedArray | null>(null);
   const inputAudioCtxRef = useRef<AudioContext | null>(null);
   const outputAudioCtxRef = useRef<AudioContext | null>(null);
+  const outputAnalyserRef = useRef<AnalyserNode | null>(null);
   const nextPlayTimeRef = useRef<number>(0);
   const activeSourcesRef = useRef<AudioBufferSourceNode[]>([]);
   const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const micOnRef = useRef<boolean>(true);
   const aiSpeakingRef = useRef<boolean>(false);
+  const roomAiSpeakingRef = useRef<boolean>(false);
+  const displayNameRef = useRef<string>(displayName);
+  const endedLocallyRef = useRef<boolean>(false);
+  const speechBurstFramesRef = useRef<number>(0);
+  const lastBargeInSentAtRef = useRef<number>(0);
 
   useEffect(() => {
     micOnRef.current = micOn;
   }, [micOn]);
 
-  // Fetch initial room info for pre-join lobby
+  useEffect(() => {
+    displayNameRef.current = displayName;
+  }, [displayName]);
+
+  useEffect(() => {
+    roomAiSpeakingRef.current = room?.aiState === 'Speaking';
+  }, [room?.aiState]);
+
+  // Fetch initial room info for pre-join lobby (and refresh while sitting in lobby so ended meetings reflect immediately)
   useEffect(() => {
     let active = true;
-    setLoadingRoom(true);
-    fetch(`/api/meet-rooms/${encodeURIComponent(roomCode)}`)
-      .then(async (r) => {
-        const data = await r.json();
-        if (!r.ok) throw new Error(data.error || 'Meeting room not found.');
-        return data.room as RoomSnapshot;
-      })
-      .then((snap) => {
-        if (!active) return;
-        setRoom(snap);
-        setRoomError(null);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setRoomError(err instanceof Error ? err.message : 'Unable to load meeting room.');
-      })
-      .finally(() => {
-        if (active) setLoadingRoom(false);
-      });
+    const fetchRoomSnapshot = (isInitial: boolean) => {
+      if (isInitial) setLoadingRoom(true);
+      const inviteQuery = inviteToken ? `?invite=${encodeURIComponent(inviteToken)}` : '';
+      fetch(`/api/meet-rooms/${encodeURIComponent(roomCode)}${inviteQuery}`)
+        .then(async (r) => {
+          const data = await r.json();
+          if (!r.ok) throw new Error(data.error || 'Meeting room not found.');
+          return data.room as RoomSnapshot;
+        })
+        .then((snap) => {
+          if (!active) return;
+          setRoom(snap);
+          setRoomError(null);
+        })
+        .catch((err) => {
+          if (!active) return;
+          if (isInitial) {
+            setRoomError(err instanceof Error ? err.message : 'Unable to load meeting room.');
+          }
+        })
+        .finally(() => {
+          if (active && isInitial) setLoadingRoom(false);
+        });
+    };
+
+    fetchRoomSnapshot(true);
+    const poll = !joined
+      ? window.setInterval(() => {
+          fetchRoomSnapshot(false);
+        }, 3000)
+      : null;
+
     return () => {
       active = false;
+      if (poll) window.clearInterval(poll);
     };
-  }, [roomCode]);
+  }, [roomCode, joined]);
 
   const flushPlayback = useCallback(() => {
     for (const s of activeSourcesRef.current) {
@@ -314,6 +371,13 @@ export function MeetRoomPage() {
       nextPlayTimeRef.current = outputAudioCtxRef.current.currentTime;
     }
     const ctx = outputAudioCtxRef.current;
+    if (!outputAnalyserRef.current) {
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.45;
+      analyser.connect(ctx.destination);
+      outputAnalyserRef.current = analyser;
+    }
     if (ctx.state === 'suspended') void ctx.resume();
 
     const floats = base64Pcm16ToFloat32(base64Pcm);
@@ -323,7 +387,7 @@ export function MeetRoomPage() {
     buffer.getChannelData(0).set(floats);
     const src = ctx.createBufferSource();
     src.buffer = buffer;
-    src.connect(ctx.destination);
+    src.connect(outputAnalyserRef.current);
 
     const startAt = Math.max(ctx.currentTime + 0.015, nextPlayTimeRef.current);
     src.start(startAt);
@@ -373,6 +437,9 @@ export function MeetRoomPage() {
 
   useEffect(() => {
     return () => {
+      if (closeFallbackTimerRef.current) {
+        window.clearTimeout(closeFallbackTimerRef.current);
+      }
       stopAllMedia();
       if (wsRef.current) {
         try {
@@ -463,76 +530,217 @@ export function MeetRoomPage() {
       proc.onaudioprocess = (ev) => {
         if (!micOnRef.current) {
           setLocalRms(0);
+          speechBurstFramesRef.current = 0;
           return;
         }
         const input = ev.inputBuffer.getChannelData(0);
         const { base64, rms } = float32ToBase64Pcm16(input);
         setLocalRms(rms);
-        // Prevent speaker-to-mic acoustic echo loop while MetaMate is speaking unless user speaks loudly (barge-in)
-        if (aiSpeakingRef.current && rms < 0.045) return;
+
+        // Natural mid-speech barge-in: browser AEC strips AI speaker echo, so normal speech energy triggers
+        // immediate playback flush + barge_in notification while keeping the full audio stream intact for Gemini Live.
+        const aiCurrentlyTalking = aiSpeakingRef.current || roomAiSpeakingRef.current;
+        if (aiCurrentlyTalking) {
+          if (rms >= 0.02) {
+            speechBurstFramesRef.current += 1;
+          } else {
+            speechBurstFramesRef.current = 0;
+          }
+
+          const now = Date.now();
+          if ((rms >= 0.036 || speechBurstFramesRef.current >= 2) && now - lastBargeInSentAtRef.current > 400) {
+            lastBargeInSentAtRef.current = now;
+            speechBurstFramesRef.current = 0;
+            flushPlayback();
+            setRoom((prev) => (prev && prev.aiState === 'Speaking' ? { ...prev, aiState: 'Listening' } : prev));
+            sendWs({
+              type: 'barge_in',
+              speaker: displayNameRef.current.trim() || 'Participant',
+              rms,
+            });
+          }
+        } else {
+          speechBurstFramesRef.current = 0;
+        }
+
         sendWs({ type: 'audio_in', data: base64, rms });
       };
     },
-    [sendWs]
+    [flushPlayback, sendWs]
   );
 
   // Join the Live Meeting Room
   const handleJoinRoom = async () => {
-    if (!room) return;
-    // Unlock playback AudioContext on user gesture
-    if (!outputAudioCtxRef.current) {
-      outputAudioCtxRef.current = new AudioContext({ sampleRate: 24000 });
-      nextPlayTimeRef.current = outputAudioCtxRef.current.currentTime;
-    }
-    if (outputAudioCtxRef.current.state === 'suspended') {
-      await outputAudioCtxRef.current.resume();
-    }
+    if (!room || room.status === 'Ended' || joining) return;
+    setJoinError(null);
+    setJoining(true);
 
-    // Request real browser microphone (and camera if enabled)
+    // Unlock playback AudioContext on user gesture without blocking room entry in muted/headless browsers
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-        video: camOn,
-      });
-      localMediaStreamRef.current = stream;
-      stream.getAudioTracks().forEach((t) => {
-        t.enabled = micOn;
-      });
-      startLocalAudioCapture(stream);
-      if (localVideoRef.current && camOn) {
-        localVideoRef.current.srcObject = stream;
+      if (!outputAudioCtxRef.current) {
+        try {
+          outputAudioCtxRef.current = new AudioContext({ sampleRate: 24000 });
+        } catch {
+          outputAudioCtxRef.current = new AudioContext();
+        }
+        nextPlayTimeRef.current = outputAudioCtxRef.current.currentTime;
+      }
+      if (outputAudioCtxRef.current.state === 'suspended') {
+        void outputAudioCtxRef.current.resume().catch(() => {});
       }
     } catch {
-      notify('Joined without microphone/camera access — you can still hear MetaMate and chat live.', 'info');
-      setMicOn(false);
-      setCamOn(false);
+      // Ignore AudioContext init issues in restricted environments
     }
+
+    // Request browser microphone/camera with non-blocking fallback so room join is always immediate
+    const mediaRequest = navigator.mediaDevices?.getUserMedia
+      ? navigator.mediaDevices
+          .getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+            video: camOn,
+          })
+          .then((stream) => {
+            if (wsRef.current === null && endedLocallyRef.current) {
+              stream.getTracks().forEach((t) => t.stop());
+              return;
+            }
+            localMediaStreamRef.current = stream;
+            stream.getAudioTracks().forEach((t) => {
+              t.enabled = micOnRef.current;
+            });
+            startLocalAudioCapture(stream);
+            if (localVideoRef.current && camOn) {
+              localVideoRef.current.srcObject = stream;
+            }
+            for (const pc of peersRef.current.values()) {
+              const existingTracks = new Set(pc.getSenders().map((s) => s.track).filter(Boolean));
+              for (const track of stream.getTracks()) {
+                if (!existingTracks.has(track)) {
+                  pc.addTrack(track, stream);
+                }
+              }
+            }
+          })
+          .catch(() => {
+            notify('Joined without microphone/camera access — you can still hear MetaMate and chat live.', 'info');
+            setMicOn(false);
+            setCamOn(false);
+          })
+      : Promise.resolve().then(() => {
+          setMicOn(false);
+          setCamOn(false);
+        });
+
+    // Give fast permission auto-grants a brief head start without ever blocking the join flow
+    await Promise.race([mediaRequest, new Promise<void>((resolve) => setTimeout(resolve, 350))]);
 
     const wsProto = window.location.protocol === 'https:' ? 'wss' : 'ws';
     const ws = new WebSocket(`${wsProto}://${window.location.host}/ws/meet-room`);
     wsRef.current = ws;
+
+    let didJoinRoom = false;
+    const connectWatchdog = window.setTimeout(() => {
+      if (!didJoinRoom) {
+        setJoining(false);
+        setJoinError('Live room WebSocket connection timed out. Please click "Join Meeting Now" again.');
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }
+    }, 8000);
 
     ws.onopen = () => {
       ws.send(
         JSON.stringify({
           type: 'join_room',
           roomCode: room.roomCode,
-          displayName: displayName.trim() || 'Participant',
+          displayName: displayName.trim() || (isExternalGuest ? 'Guest' : 'Participant'),
           clientRole: 'participant',
-          micOn,
+          specialistRole: isHumanSpecialistRole ? 'human_agent' : undefined,
+          isHumanSpecialist: isHumanSpecialistRole,
+          isHost: !isExternalGuest,
+          isExternalGuest,
+          inviteToken,
+          micOn: micOnRef.current,
           camOn,
         })
       );
-      setJoined(true);
+    };
+
+    ws.onerror = () => {
+      window.clearTimeout(connectWatchdog);
+      if (!didJoinRoom) {
+        setJoining(false);
+        setJoinError('Could not connect to the live room server. Please refresh or retry joining.');
+      }
+    };
+
+    ws.onclose = () => {
+      window.clearTimeout(connectWatchdog);
+      if (!didJoinRoom) {
+        setJoining(false);
+      }
     };
 
     ws.onmessage = async (ev) => {
-      const msg = JSON.parse(ev.data) as { event: string; payload: Record<string, unknown> };
+      let msg: { event: string; payload: Record<string, unknown> };
+      try {
+        msg = JSON.parse(ev.data) as { event: string; payload: Record<string, unknown> };
+      } catch {
+        return;
+      }
       if (msg.event === 'room:joined') {
+        didJoinRoom = true;
+        window.clearTimeout(connectWatchdog);
+        setJoining(false);
+        setJoined(true);
+        const joinedRoom = msg.payload.room as unknown as RoomSnapshot;
         setMyPeerId(String(msg.payload.peerId || ''));
-        setRoom(msg.payload.room as unknown as RoomSnapshot);
+        setRoom(joinedRoom);
+        if (joinedRoom?.status === 'Ended') {
+          stopAllMedia();
+        }
       } else if (msg.event === 'room:state') {
-        setRoom(msg.payload as unknown as RoomSnapshot);
+        const nextRoom = msg.payload as unknown as RoomSnapshot;
+        setRoom((prev) => {
+          if (nextRoom.status === 'Ended' && prev?.status !== 'Ended') {
+            stopAllMedia();
+            setInterimProspect('');
+            setInterimAgent('');
+            if (!endedLocallyRef.current) {
+              notify(nextRoom.endReason || 'This meeting has finished.', 'info');
+            }
+          }
+          return nextRoom;
+        });
+      } else if (msg.event === 'meeting:ended') {
+        const endedBy = String(msg.payload.endedBy || 'Host');
+        const endedAt = String(msg.payload.endedAt || new Date().toISOString());
+        const reason = String(msg.payload.reason || `Meeting finished — ended by ${endedBy}.`);
+        stopAllMedia();
+        setInterimProspect('');
+        setInterimAgent('');
+        setRoom((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: 'Ended',
+                aiAdmissionStatus: 'Ended',
+                geminiStatus: 'Ended',
+                aiState: 'Idle',
+                crawlingDomain: null,
+                endedBy,
+                endedAt,
+                endReason: reason,
+                currentContext: reason,
+              }
+            : prev
+        );
+        if (!endedLocallyRef.current) {
+          notify(reason, 'info');
+        }
       } else if (msg.event === 'rtc:peer_joined') {
         const peerId = String(msg.payload.peerId || '');
         const peerName = String(msg.payload.displayName || 'Participant');
@@ -576,6 +784,10 @@ export function MeetRoomPage() {
         playPcm24k(String(msg.payload.data || ''));
       } else if (msg.event === 'ai:interrupted') {
         flushPlayback();
+        setInterimAgent('');
+        setRoom((prev) => (prev ? { ...prev, aiState: prev.paused || prev.humanTakeover || prev.status === 'Ended' ? 'Idle' : 'Listening' } : prev));
+      } else if (msg.event === 'ai:turn_complete') {
+        setRoom((prev) => (prev && prev.status === 'Active' ? { ...prev, aiState: 'Listening' } : prev));
       } else if (msg.event === 'transcript:interim') {
         if (msg.payload.speakerRole === 'prospect') setInterimProspect(String(msg.payload.text || ''));
         else setInterimAgent(String(msg.payload.text || ''));
@@ -627,14 +839,78 @@ export function MeetRoomPage() {
         if (learned) {
           notify(`MetaMate learned ${learned.name} (${learned.websiteUrl}) live and opened it on screen!`, 'success');
         }
+      } else if (msg.event === 'room:language_updated') {
+        const nextLang = String(msg.payload.language || '');
+        if (nextLang) {
+          setRoom((prev) => (prev ? { ...prev, language: nextLang } : prev));
+          notify(`AI spoken language switched to ${nextLang}.`, 'info');
+        }
+      } else if (msg.event === 'specialist:joined' || msg.event === 'specialist:activated') {
+        const spec = msg.payload as unknown as SpecialistAgentState;
+        setRoom((prev) => (prev ? { ...prev, specialistAgent: spec } : prev));
+        notify(`${spec.agentName} joined to assist with ${spec.triggeredTopic || spec.specialty}.`, 'info');
+      } else if (msg.event === 'human:requested') {
+        const req = msg.payload as unknown as HumanJoinRequestRecord;
+        setRoom((prev) =>
+          prev
+            ? {
+                ...prev,
+                humanRequests: [req, ...(prev.humanRequests || []).filter((x) => x.id !== req.id)],
+              }
+            : prev
+        );
+        notify(`Panel Center ringing — ${req.requestedBy} requested a human specialist.`, 'info');
+      } else if (msg.event === 'human:request_resolved') {
+        const req = msg.payload as unknown as HumanJoinRequestRecord;
+        setRoom((prev) =>
+          prev
+            ? {
+                ...prev,
+                humanRequests: (prev.humanRequests || []).map((x) => (x.id === req.id ? req : x)),
+              }
+            : prev
+        );
+        notify(`Panel Center ${req.status.toLowerCase()} the human join request.`, 'info');
       } else if (msg.event === 'report:generating') {
         setIsGeneratingReport(true);
       } else if (msg.event === 'report:ready') {
         setIsGeneratingReport(false);
         setFinalReport((msg.payload.report as FinalReport) || null);
         notify('Post-meeting AI sales report generated and saved.', 'success');
+      } else if (msg.event === 'report:emailed') {
+        setIsGeneratingReport(false);
+        if (msg.payload.report) {
+          setFinalReport(msg.payload.report as FinalReport);
+        }
+        const dispatch = (msg.payload.emailDispatch as EmailDispatchRecord) || null;
+        setEmailedReportDispatch(dispatch);
+        if (dispatch) {
+          notify(
+            dispatch.deliveryStatus === 'Sent'
+              ? `Post-meeting report emailed automatically to ${dispatch.recipients.join(', ')}.`
+              : `Post-meeting report saved to email outbox (${dispatch.recipients.join(', ')}).`,
+            'success'
+          );
+        }
+        if (endedLocallyRef.current) {
+          if (closeFallbackTimerRef.current) {
+            window.clearTimeout(closeFallbackTimerRef.current);
+            closeFallbackTimerRef.current = null;
+          }
+          setTabCloseAttempted(true);
+          try {
+            window.close();
+          } catch {
+            // Browsers block closing tabs not opened via script; confirmation screen remains visible
+          }
+        }
       } else if (msg.event === 'session:error') {
-        notify(String(msg.payload.error || 'Meeting room error.'), 'error');
+        const errText = String(msg.payload.error || 'Meeting room error.');
+        if (!didJoinRoom) {
+          setJoining(false);
+          setJoinError(errText);
+        }
+        notify(errText, 'error');
       }
     };
   };
@@ -770,17 +1046,42 @@ export function MeetRoomPage() {
   };
 
   const handleCopyInviteLink = () => {
-    const shareUrl = `${window.location.origin}/meet/${roomCode}`;
+    const shareUrl =
+      room?.shareUrl && /^https?:\/\//i.test(room.shareUrl)
+        ? room.shareUrl
+        : `${window.location.origin.replace('://ais-dev-', '://ais-pre-')}/meet/${roomCode}`;
     void navigator.clipboard.writeText(shareUrl);
     setCopiedLink(true);
-    notify('Copied meeting room link! Open it in another tab or share with a prospect.', 'success');
+    notify('Copied shareable meeting room link!', 'success');
     window.setTimeout(() => setCopiedLink(false), 2000);
   };
 
+  const handleAttemptCloseTab = () => {
+    setTabCloseAttempted(true);
+    try {
+      window.close();
+    } catch {
+      // ignore browser restriction
+    }
+  };
+
   const handleEndMeeting = () => {
+    endedLocallyRef.current = true;
+    setClientCallEnded(true);
     stopAllMedia();
-    sendWs({ type: 'end_meeting' });
+    sendWs({
+      type: 'end_meeting',
+      endedBy: displayName.trim() || 'Meeting Host',
+      clientSideEnd: true,
+    });
     setIsGeneratingReport(true);
+    if (closeFallbackTimerRef.current) {
+      window.clearTimeout(closeFallbackTimerRef.current);
+    }
+    closeFallbackTimerRef.current = window.setTimeout(() => {
+      setIsGeneratingReport(false);
+      handleAttemptCloseTab();
+    }, 5500);
   };
 
   if (loadingRoom) {
@@ -812,8 +1113,52 @@ export function MeetRoomPage() {
     );
   }
 
-  // PRE-JOIN LOBBY
+  // PRE-JOIN LOBBY (or Meeting Finished screen if room has already ended)
   if (!joined) {
+    if (room.status === 'Ended') {
+      return (
+        <div className="min-h-screen bg-[#FAFAFA] flex items-center justify-center p-6">
+          <div className="bg-white border border-neutral-200 rounded-2xl p-8 max-w-lg w-full text-center space-y-5">
+            <div className="w-12 h-12 rounded-full bg-neutral-100 border border-neutral-200 flex items-center justify-center mx-auto">
+              <PhoneOff className="w-5 h-5 text-neutral-700" />
+            </div>
+            <div className="space-y-1.5">
+              <p className="text-xs font-mono uppercase tracking-wider text-neutral-500 font-semibold">
+                MetaMate Live Room · {room.roomCode}
+              </p>
+              <h1 className="text-2xl font-bold text-[#0A0A0A]">Meeting Finished</h1>
+              <p className="text-sm text-neutral-600">{room.meetingTitle}</p>
+            </div>
+            <div className="p-4 bg-[#FAFAFA] border border-neutral-200 rounded-xl text-xs text-neutral-700 space-y-1">
+              <p className="font-semibold text-[#0A0A0A]">
+                {room.endReason || 'This meeting session has ended.'}
+              </p>
+              {room.endedAt && (
+                <p className="font-mono text-[11px] text-neutral-500">
+                  Finished at {new Date(room.endedAt).toLocaleString()}
+                </p>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+              <Link
+                to="/dashboard/reports"
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-white bg-[#0A0A0A] hover:bg-neutral-800 rounded-lg"
+              >
+                <FileText className="w-4 h-4 text-[#FF6B1A]" />
+                <span>View Post-Meeting Report</span>
+              </Link>
+              <Link
+                to="/dashboard/meetings"
+                className="inline-flex items-center justify-center px-4 py-2.5 text-xs font-semibold border border-neutral-300 bg-white hover:bg-neutral-50 text-[#0A0A0A] rounded-lg"
+              >
+                Back to Meetings
+              </Link>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="min-h-screen bg-[#FAFAFA] flex items-center justify-center p-6">
         <div className="bg-white border border-neutral-200 rounded-2xl p-8 max-w-xl w-full space-y-6">
@@ -828,13 +1173,27 @@ export function MeetRoomPage() {
                 <strong>{room.companyName}</strong>
               </p>
             </div>
-            <Link
-              to="/dashboard/live-console"
-              className="text-xs font-semibold text-neutral-600 hover:text-[#0A0A0A] whitespace-nowrap"
-            >
-              Console &rarr;
-            </Link>
+            {!isExternalGuest && (
+              <Link
+                to="/dashboard/live-console"
+                className="text-xs font-semibold text-neutral-600 hover:text-[#0A0A0A] whitespace-nowrap"
+              >
+                Console &rarr;
+              </Link>
+            )}
           </div>
+
+          <FemalePresenter3D
+            displayName={room.aiParticipant.displayName}
+            voiceName={room.voiceName}
+            statusLabel="3D Live Video Presenter · Ready to Join"
+            admitted={false}
+            isSpeaking={false}
+            isListening={true}
+            compact={false}
+            initialPreset="portrait"
+            initialTheme="executive"
+          />
 
           <div className="space-y-4 pt-2 border-t border-neutral-200">
             <div>
@@ -883,13 +1242,31 @@ export function MeetRoomPage() {
               citations, and generates a post-meeting report automatically.
             </div>
 
+            {joinError && (
+              <div
+                role="alert"
+                className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800 flex items-start gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <span>{joinError}</span>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center gap-3 pt-1">
               <button
                 type="button"
+                disabled={joining}
                 onClick={() => void handleJoinRoom()}
-                className="flex-1 inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-[#FF6B1A] hover:bg-[#E55A0F] rounded-lg transition-colors"
+                className="flex-1 inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-[#FF6B1A] hover:bg-[#E55A0F] rounded-lg transition-colors disabled:opacity-60"
               >
-                <span>Join Meeting Now</span>
+                {joining ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Joining Meeting...</span>
+                  </>
+                ) : (
+                  <span>Join Meeting Now</span>
+                )}
               </button>
               <button
                 type="button"
@@ -908,7 +1285,104 @@ export function MeetRoomPage() {
 
   const aiAdmitted = room.aiAdmissionStatus === 'Connected';
   const aiWaiting = room.aiAdmissionStatus === 'Waiting Room';
+  const isMeetingFinished = room.status === 'Ended';
+  const isAiSpeaking = !isMeetingFinished && (aiSpeakingNow || room.aiState === 'Speaking');
   const remoteEntries = Object.entries(remoteStreams);
+  const activeRingingRequest = (room.humanRequests || []).find((r) => r.status === 'Ringing') || null;
+  const specialistAgent = room.specialistAgent?.active ? room.specialistAgent : null;
+
+  // Client-side End Call -> Auto-Report Email + Close Tab Confirmation View
+  if (clientCallEnded) {
+    return (
+      <div className="min-h-screen bg-[#FAFAFA] flex items-center justify-center p-6">
+        <div className="bg-white border border-neutral-200 rounded-2xl p-8 max-w-xl w-full space-y-6">
+          <div className="flex items-start gap-4">
+            <div className="w-12 h-12 rounded-xl bg-[#0A0A0A] text-white flex items-center justify-center shrink-0">
+              {isGeneratingReport ? (
+                <Loader2 className="w-5 h-5 text-[#FF6B1A] animate-spin" />
+              ) : (
+                <CheckCircle2 className="w-5 h-5 text-[#FF6B1A]" />
+              )}
+            </div>
+            <div>
+              <p className="text-xs font-mono uppercase tracking-wider text-[#FF6B1A] font-semibold">
+                Client Call Ended · {room.roomCode}
+              </p>
+              <h1 className="text-2xl font-bold text-[#0A0A0A] mt-0.5">
+                {isGeneratingReport
+                  ? 'Finalizing Call & Sending Report Automatically...'
+                  : 'Call Ended & Report Emailed Automatically'}
+              </h1>
+              <p className="text-sm text-neutral-600 mt-1">
+                {tabCloseAttempted
+                  ? 'Your browser prevented automatic script closing of this tab. Your meeting report has already been saved and emailed.'
+                  : 'Generating your structured post-meeting report and emailing all registered attendees...'}
+              </p>
+            </div>
+          </div>
+
+          {finalReport && (
+            <div className="p-4 bg-[#FAFAFA] border border-neutral-200 rounded-xl space-y-2 text-xs">
+              <p className="font-mono uppercase text-[10px] text-neutral-500 font-semibold">
+                Executive Summary
+              </p>
+              <p className="text-neutral-800 leading-relaxed">{finalReport.executiveSummary}</p>
+            </div>
+          )}
+
+          {emailedReportDispatch && (
+            <div className="p-4 bg-[#FFF4ED] border border-[#FF6B1A]/40 rounded-xl space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-bold text-[#0A0A0A]">
+                  <Mail className="w-4 h-4 text-[#FF6B1A]" />
+                  <span>Automated Email Dispatch ({emailedReportDispatch.deliveryStatus})</span>
+                </span>
+                <span className="font-mono text-[10px] text-neutral-600">
+                  {new Date(emailedReportDispatch.createdAt).toLocaleTimeString()}
+                </span>
+              </div>
+              <p className="text-neutral-700 font-mono">
+                Recipients: {emailedReportDispatch.recipients.join(', ')}
+              </p>
+              <p className="text-neutral-600">
+                {emailedReportDispatch.deliveryStatus === 'Sent'
+                  ? 'Delivered via SMTP'
+                  : emailedReportDispatch.errorMessage || 'Saved in persistent Workspace Email Outbox'}
+              </p>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-3 pt-1">
+            <button
+              type="button"
+              onClick={handleAttemptCloseTab}
+              className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 text-xs font-semibold text-white bg-[#FF6B1A] hover:bg-[#E55A0F] rounded-lg"
+            >
+              <X className="w-4 h-4" />
+              <span>Close Tab Now</span>
+            </button>
+            {!isExternalGuest && (
+              <>
+                <Link
+                  to="/dashboard/reports"
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-white bg-[#0A0A0A] hover:bg-neutral-800 rounded-lg"
+                >
+                  <FileText className="w-4 h-4 text-[#FF6B1A]" />
+                  <span>View Full Reports</span>
+                </Link>
+                <Link
+                  to="/dashboard/meetings"
+                  className="inline-flex items-center justify-center px-4 py-2.5 text-xs font-semibold border border-neutral-300 bg-white hover:bg-neutral-50 text-[#0A0A0A] rounded-lg"
+                >
+                  Back to Meetings
+                </Link>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#FAFAFA] flex flex-col">
@@ -921,33 +1395,95 @@ export function MeetRoomPage() {
           <div className="min-w-0">
             <h1 className="text-sm font-bold text-[#0A0A0A] truncate">{room.meetingTitle}</h1>
             <p className="text-[11px] font-mono text-neutral-500">
-              Room {room.roomCode} · {room.companyName} · Gemini Live ({room.geminiStatus})
-              {room.latencyMs ? ` · ${room.latencyMs}ms` : ''}
+              Room {room.roomCode} · {room.companyName} ·{' '}
+              {isMeetingFinished ? 'Meeting Finished' : `Gemini Live (${room.geminiStatus})`}
+              {room.latencyMs && !isMeetingFinished ? ` · ${room.latencyMs}ms` : ''}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {!isMeetingFinished && (
+            <label className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-[#FAFAFA] border border-neutral-200 rounded-lg text-xs text-[#0A0A0A]">
+              <Globe className="w-3.5 h-3.5 text-[#FF6B1A] shrink-0" />
+              <select
+                aria-label="AI Spoken Language"
+                value={room.language || 'English (US)'}
+                onChange={(e) => sendWs({ type: 'set_language', language: e.target.value })}
+                className="bg-transparent text-xs font-medium text-[#0A0A0A] focus:outline-none pr-1"
+              >
+                {SPEECH_LANGUAGES.map((lang) => (
+                  <option key={lang} value={lang}>
+                    {lang}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-mono bg-[#FAFAFA] border border-neutral-200 rounded-md text-[#0A0A0A]">
             <Users className="w-3.5 h-3.5 text-[#FF6B1A]" />
-            <span>{room.participants.length + (aiAdmitted ? 1 : 0)} in call</span>
+            <span>
+              {isMeetingFinished
+                ? 'Call Ended'
+                : `${room.participants.length + (aiAdmitted ? 1 : 0) + (specialistAgent ? 1 : 0)} in call`}
+            </span>
           </span>
-          <button
-            type="button"
-            onClick={handleCopyInviteLink}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-neutral-300 bg-white hover:bg-neutral-50 text-[#0A0A0A] rounded-lg"
-          >
-            {copiedLink ? <Check className="w-3.5 h-3.5 text-green-700" /> : <Copy className="w-3.5 h-3.5" />}
-            <span>{copiedLink ? 'Link Copied' : 'Invite Participant'}</span>
-          </button>
-          <Link
-            to="/dashboard/live-console"
-            className="px-3 py-1.5 text-xs font-semibold border border-neutral-300 bg-white hover:bg-neutral-50 text-[#0A0A0A] rounded-lg"
-          >
-            Operator Console
-          </Link>
+          {!isExternalGuest && !isMeetingFinished && (
+            <button
+              type="button"
+              onClick={handleCopyInviteLink}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-neutral-300 bg-white hover:bg-neutral-50 text-[#0A0A0A] rounded-lg"
+            >
+              {copiedLink ? <Check className="w-3.5 h-3.5 text-green-700" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{copiedLink ? 'Link Copied' : 'Invite Participant'}</span>
+            </button>
+          )}
+          {!isExternalGuest && (
+            <Link
+              to="/dashboard/live-console"
+              className="px-3 py-1.5 text-xs font-semibold border border-neutral-300 bg-white hover:bg-neutral-50 text-[#0A0A0A] rounded-lg"
+            >
+              Operator Console
+            </Link>
+          )}
         </div>
       </header>
+
+      {/* Cross-Participant Meeting Finished Banner */}
+      {isMeetingFinished && (
+        <div
+          data-testid="meeting-finished-banner"
+          className="bg-[#0A0A0A] text-white px-5 py-4 border-b border-neutral-800 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-full bg-red-600/20 border border-red-500/40 flex items-center justify-center shrink-0">
+              <PhoneOff className="w-4 h-4 text-red-400" />
+            </div>
+            <div>
+              <p className="text-sm font-bold">Meeting Finished</p>
+              <p className="text-xs text-neutral-300">
+                {room.endReason || `Ended by ${room.endedBy || 'Host'}`}{' '}
+                {room.endedAt ? `· ${new Date(room.endedAt).toLocaleTimeString()}` : ''}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <Link
+              to="/dashboard/reports"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#FF6B1A] hover:bg-[#E55A0F] text-white rounded-lg"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              <span>View Post-Meeting Report</span>
+            </Link>
+            <Link
+              to="/dashboard/meetings"
+              className="px-3.5 py-2 text-xs font-semibold bg-neutral-800 hover:bg-neutral-700 text-white rounded-lg"
+            >
+              Back to Meetings
+            </Link>
+          </div>
+        </div>
+      )}
 
       {/* Google-Meet-Style Waiting Room Admission Banner for MetaMate AI */}
       {aiWaiting && room.status === 'Active' && (
@@ -1031,6 +1567,7 @@ export function MeetRoomPage() {
                   e.preventDefault();
                   const cleaned = domainInput.trim();
                   if (!cleaned) return;
+                  flushPlayback();
                   sendWs({ type: 'learn_domain', websiteUrl: cleaned });
                   setDomainInput('');
                   setShowDomainBar(false);
@@ -1402,55 +1939,71 @@ export function MeetRoomPage() {
 
           {/* Participant Video / Audio Grid */}
           <div className={`grid grid-cols-1 ${room.demoStage?.active ? 'md:grid-cols-2 lg:grid-cols-3' : 'md:grid-cols-2'} gap-4`}>
-            {/* MetaMate AI Live Attendee Tile */}
-            <div
-              className={`relative aspect-video bg-white rounded-xl border-2 p-6 flex flex-col items-center justify-center text-center transition-colors ${
-                aiSpeakingNow
-                  ? 'border-[#FF6B1A]'
-                  : aiAdmitted
-                    ? 'border-[#0A0A0A]'
-                    : 'border-dashed border-neutral-300'
-              }`}
-            >
+            {/* MetaMate AI Live 3D Female Video Presenter Tile */}
+            <FemalePresenter3D
+              displayName={room.aiParticipant.displayName}
+              voiceName={room.voiceName}
+              statusLabel={
+                isMeetingFinished
+                  ? 'Meeting Finished'
+                  : !aiAdmitted
+                    ? room.aiAdmissionStatus
+                    : room.humanTakeover
+                      ? 'Human Takeover Active'
+                      : room.paused
+                        ? 'Paused by Operator'
+                        : room.muted
+                          ? 'Muted'
+                          : isAiSpeaking
+                            ? 'Speaking Live'
+                            : 'Listening Live (Gemini Live)'
+              }
+              admitted={!isMeetingFinished && aiAdmitted}
+              isSpeaking={isAiSpeaking}
+              isListening={!isMeetingFinished && aiAdmitted && !isAiSpeaking && !room.paused && !room.humanTakeover}
+              isPresentingDemo={!isMeetingFinished && Boolean(room.demoStage?.active)}
+              isMuted={room.muted}
+              isPaused={isMeetingFinished || room.paused || room.humanTakeover}
+              listenerRms={isMeetingFinished ? 0 : localRms}
+              getAnalyser={() => outputAnalyserRef.current}
+              initialPreset="portrait"
+              initialTheme="executive"
+            />
+
+            {/* New Technical Specialist AI Agent Card (Auto-Entered on Deep Technical Topics) */}
+            {specialistAgent && (
               <div
-                className={`w-16 h-16 rounded-2xl flex items-center justify-center mb-3 transition-transform ${
-                  aiSpeakingNow ? 'bg-[#FF6B1A] text-white scale-105' : 'bg-[#0A0A0A] text-white'
-                }`}
+                data-testid="technical-specialist-tile"
+                className="relative aspect-video bg-[#0A0A0A] text-white border-2 border-[#FF6B1A] rounded-xl overflow-hidden flex flex-col justify-between p-5"
               >
-                <Bot className="w-8 h-8" />
-              </div>
-              <h2 className="text-base font-bold text-[#0A0A0A]">{room.aiParticipant.displayName}</h2>
-              <p className="text-xs font-mono text-neutral-500 mt-1">
-                {!aiAdmitted
-                  ? room.aiAdmissionStatus
-                  : room.humanTakeover
-                    ? 'Human Takeover Active'
-                    : room.paused
-                      ? 'Paused by Operator'
-                      : room.muted
-                        ? 'Muted'
-                        : aiSpeakingNow
-                          ? 'Speaking Live...'
-                          : 'Listening Live (Gemini Live)'}
-              </p>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider text-[#FF6B1A] font-semibold">
+                    <Cpu className="w-3.5 h-3.5" />
+                    <span>Technical Specialist AI Entered</span>
+                  </span>
+                  <span className="text-[10px] font-mono text-neutral-400">
+                    {specialistAgent.joinedAt
+                      ? new Date(specialistAgent.joinedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                      : 'Live'}
+                  </span>
+                </div>
 
-              {/* Animated voice bars when speaking */}
-              <div className="mt-4 flex items-end gap-1 h-5">
-                {[0.5, 1, 0.7, 0.9, 0.6].map((h, idx) => (
-                  <span
-                    key={idx}
-                    className={`w-1 rounded-full transition-all duration-150 ${
-                      aiSpeakingNow ? 'bg-[#FF6B1A] animate-pulse' : 'bg-neutral-200'
-                    }`}
-                    style={{ height: aiSpeakingNow ? `${Math.round(h * 20)}px` : '4px' }}
-                  />
-                ))}
-              </div>
+                <div className="space-y-1.5 my-auto py-2">
+                  <div className="w-11 h-11 rounded-xl bg-[#FF6B1A]/15 border border-[#FF6B1A] flex items-center justify-center">
+                    <Cpu className="w-5 h-5 text-[#FF6B1A]" />
+                  </div>
+                  <p className="text-sm font-bold text-white">{specialistAgent.agentName}</p>
+                  <p className="text-xs text-neutral-300 line-clamp-2">
+                    Topic: {specialistAgent.triggeredTopic || specialistAgent.specialty}
+                  </p>
+                </div>
 
-              <div className="absolute top-3 right-3 text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-[#FAFAFA] border border-neutral-200 text-neutral-600">
-                Voice: {room.voiceName}
+                <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-neutral-300 pt-2 border-t border-neutral-800">
+                  <span>Triggered by {specialistAgent.triggeredBy}</span>
+                  <span className="text-[#FF6B1A]">Architecture &amp; Security</span>
+                </div>
               </div>
-            </div>
+            )}
 
             {/* Local Participant Tile */}
             <div className="relative aspect-video bg-white border border-neutral-200 rounded-xl overflow-hidden flex flex-col items-center justify-center">
@@ -1461,7 +2014,9 @@ export function MeetRoomPage() {
                   <div className="w-14 h-14 rounded-full bg-[#FAFAFA] border border-neutral-300 flex items-center justify-center text-lg font-bold text-[#0A0A0A] mx-auto mb-2">
                     {(displayName.trim()[0] || 'Y').toUpperCase()}
                   </div>
-                  <p className="text-sm font-semibold text-[#0A0A0A]">{displayName} (You)</p>
+                  <p className="text-sm font-semibold text-[#0A0A0A]">
+                    {displayName} (You){isHumanSpecialistRole ? ' · Human Specialist' : ''}
+                  </p>
                   <p className="text-xs text-neutral-500 mt-0.5">{micOn ? 'Microphone Active' : 'Muted'}</p>
                   {/* Live mic level meter */}
                   <div className="mt-3 w-36 h-1.5 bg-neutral-100 rounded-full overflow-hidden mx-auto">
@@ -1473,9 +2028,25 @@ export function MeetRoomPage() {
                 </div>
               )}
               <div className="absolute bottom-2.5 left-2.5 px-2.5 py-1 rounded-md bg-white/95 border border-neutral-200 text-xs font-semibold text-[#0A0A0A]">
-                {displayName} (You) {myPeerId ? '' : ''}
+                {displayName} (You){isHumanSpecialistRole ? ' · Human Specialist' : ''}
               </div>
             </div>
+
+            {/* Joined Human Specialists (Visible Across Participants) */}
+            {room.participants
+              .filter((p) => p.peerId !== myPeerId && p.isHumanSpecialist && !remoteStreams[p.peerId])
+              .map((specPeer) => (
+                <div
+                  key={specPeer.peerId}
+                  className="relative aspect-video bg-white border-2 border-[#0A0A0A] rounded-xl overflow-hidden flex flex-col items-center justify-center p-5 text-center"
+                >
+                  <div className="w-12 h-12 rounded-full bg-[#0A0A0A] text-white flex items-center justify-center font-bold text-base mb-2">
+                    {(specPeer.displayName[0] || 'H').toUpperCase()}
+                  </div>
+                  <p className="text-sm font-bold text-[#0A0A0A]">{specPeer.displayName}</p>
+                  <p className="text-xs text-[#FF6B1A] font-mono mt-0.5">Human Specialist Joined Call</p>
+                </div>
+              ))}
 
             {/* Remote Human Participants (WebRTC Mesh) */}
             {remoteEntries.map(([peerId, info]) => (
@@ -1601,7 +2172,8 @@ export function MeetRoomPage() {
             onSubmit={(e) => {
               e.preventDefault();
               const clean = chatInput.trim();
-              if (!clean) return;
+              if (!clean || room.status !== 'Active') return;
+              flushPlayback();
               sendWs({ type: 'chat_message', text: clean, speaker: displayName, addressAi: true });
               setChatInput('');
             }}
@@ -1612,8 +2184,12 @@ export function MeetRoomPage() {
               value={chatInput}
               onChange={(e) => setChatInput(e.target.value)}
               disabled={room.status !== 'Active'}
-              placeholder="Ask MetaMate a question or send chat..."
-              className="flex-1 px-3 py-2 text-xs bg-[#FAFAFA] border border-neutral-300 rounded-lg text-[#0A0A0A] focus:outline-none focus:border-[#0A0A0A]"
+              placeholder={
+                room.status === 'Ended'
+                  ? 'Meeting finished — chat is read-only'
+                  : 'Ask MetaMate a question or send chat...'
+              }
+              className="flex-1 px-3 py-2 text-xs bg-[#FAFAFA] border border-neutral-300 rounded-lg text-[#0A0A0A] focus:outline-none focus:border-[#0A0A0A] disabled:opacity-60"
             />
             <button
               type="submit"
@@ -1627,7 +2203,27 @@ export function MeetRoomPage() {
       </div>
 
       {/* Bottom Call Control Dock */}
-      <footer className="bg-white border-t border-neutral-200 px-5 py-3.5 flex flex-wrap items-center justify-center gap-2.5">
+      {isMeetingFinished ? (
+        <footer className="bg-white border-t border-neutral-200 px-5 py-3.5 flex flex-wrap items-center justify-center gap-3">
+          <span className="text-xs font-semibold text-neutral-700">
+            This meeting has finished. Audio, microphone, and live sharing have stopped.
+          </span>
+          <Link
+            to="/dashboard/reports"
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#0A0A0A] hover:bg-neutral-800 text-white rounded-lg"
+          >
+            <FileText className="w-3.5 h-3.5 text-[#FF6B1A]" />
+            <span>View Post-Meeting Report</span>
+          </Link>
+          <Link
+            to="/dashboard/meetings"
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold border border-neutral-300 bg-white hover:bg-neutral-50 text-[#0A0A0A] rounded-lg"
+          >
+            <span>Back to Meetings</span>
+          </Link>
+        </footer>
+      ) : (
+        <footer className="bg-white border-t border-neutral-200 px-5 py-3.5 flex flex-wrap items-center justify-center gap-2.5">
         <button
           type="button"
           onClick={handleToggleMic}
@@ -1667,39 +2263,43 @@ export function MeetRoomPage() {
           <span>{screenSharing ? 'Stop Sharing Screen' : 'Share Screen to AI'}</span>
         </button>
 
-        <button
-          type="button"
-          onClick={() => {
-            if (room.demoStage?.active) {
-              sendWs({ type: 'close_demo' });
-            } else {
-              sendWs({ type: 'present_demo', startTour: true, tourStep: 0, askAiToNarrate: aiAdmitted });
-            }
-          }}
-          className={`inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold rounded-lg border transition-colors ${
-            room.demoStage?.active
-              ? 'bg-[#0A0A0A] text-white border-[#0A0A0A]'
-              : 'bg-white text-[#0A0A0A] border-neutral-300 hover:border-[#0A0A0A]'
-          }`}
-        >
-          <Presentation className="w-4 h-4 text-[#FF6B1A]" />
-          <span>{room.demoStage?.active ? 'Stop MetaMate Demo' : 'Demo MetaMate Live'}</span>
-        </button>
+        {!isExternalGuest && (
+          <>
+            <button
+              type="button"
+              onClick={() => {
+                if (room.demoStage?.active) {
+                  sendWs({ type: 'close_demo' });
+                } else {
+                  sendWs({ type: 'present_demo', startTour: true, tourStep: 0, askAiToNarrate: aiAdmitted });
+                }
+              }}
+              className={`inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold rounded-lg border transition-colors ${
+                room.demoStage?.active
+                  ? 'bg-[#0A0A0A] text-white border-[#0A0A0A]'
+                  : 'bg-white text-[#0A0A0A] border-neutral-300 hover:border-[#0A0A0A]'
+              }`}
+            >
+              <Presentation className="w-4 h-4 text-[#FF6B1A]" />
+              <span>{room.demoStage?.active ? 'Stop MetaMate Demo' : 'Demo MetaMate Live'}</span>
+            </button>
 
-        <button
-          type="button"
-          onClick={() => setShowDomainBar((v) => !v)}
-          className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold rounded-lg border transition-colors ${
-            showDomainBar
-              ? 'bg-[#0A0A0A] text-white border-[#0A0A0A]'
-              : 'bg-white text-[#0A0A0A] border-neutral-300 hover:border-[#0A0A0A]'
-          }`}
-        >
-          <Globe className="w-4 h-4 text-[#FF6B1A]" />
-          <span>Learn Domain Live</span>
-        </button>
+            <button
+              type="button"
+              onClick={() => setShowDomainBar((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold rounded-lg border transition-colors ${
+                showDomainBar
+                  ? 'bg-[#0A0A0A] text-white border-[#0A0A0A]'
+                  : 'bg-white text-[#0A0A0A] border-neutral-300 hover:border-[#0A0A0A]'
+              }`}
+            >
+              <Globe className="w-4 h-4 text-[#FF6B1A]" />
+              <span>Learn Domain Live</span>
+            </button>
+          </>
+        )}
 
-        {aiAdmitted && (
+        {aiAdmitted && !isExternalGuest && (
           <>
             <button
               type="button"
@@ -1732,13 +2332,52 @@ export function MeetRoomPage() {
 
         <button
           type="button"
+          onClick={() =>
+            sendWs({
+              type: 'request_human',
+              requestedBy: displayName.trim() || 'Participant',
+              reason: 'Participant clicked Request Human inside the live room.',
+            })
+          }
+          className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold rounded-lg border transition-colors ${
+            activeRingingRequest
+              ? 'bg-[#FFF4ED] text-[#0A0A0A] border-[#FF6B1A]'
+              : 'bg-white text-[#0A0A0A] border-neutral-300 hover:border-[#0A0A0A]'
+          }`}
+        >
+          <PhoneCall className="w-4 h-4 text-[#FF6B1A]" />
+          <span>{activeRingingRequest ? 'Panel Center Ringing...' : 'Request Human'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() =>
+            sendWs({
+              type: 'summon_specialist',
+              requestedBy: displayName.trim() || 'Participant',
+              topic: 'Technical Architecture, API & Security Deep-Dive',
+            })
+          }
+          className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold rounded-lg border transition-colors ${
+            specialistAgent
+              ? 'bg-[#0A0A0A] text-white border-[#0A0A0A]'
+              : 'bg-white text-[#0A0A0A] border-neutral-300 hover:border-[#0A0A0A]'
+          }`}
+        >
+          <Cpu className="w-4 h-4 text-[#FF6B1A]" />
+          <span>{specialistAgent ? 'Tech Specialist Active' : 'Summon Tech Specialist'}</span>
+        </button>
+
+        <button
+          type="button"
           onClick={handleEndMeeting}
           className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold bg-red-600 hover:bg-red-700 text-white rounded-lg"
         >
           <PhoneOff className="w-4 h-4" />
-          <span>End Meeting &amp; Report</span>
+          <span>End Call &amp; Email Report</span>
         </button>
       </footer>
+      )}
     </div>
   );
 }

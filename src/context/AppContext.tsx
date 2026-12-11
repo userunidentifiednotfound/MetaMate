@@ -16,6 +16,8 @@ import type {
   AgentConfig,
   AgentRole,
   CalendarEventRecord,
+  EmailDispatchRecord,
+  HumanJoinRequestRecord,
   Lead,
   LeadStatus,
   Meeting,
@@ -30,6 +32,8 @@ import type {
   UserSettings,
 } from '../types/metamate';
 
+import { isGuestSessionActiveSync } from '../utils/guestRoomGuard';
+
 const STORAGE_KEY = 'metamate_workspace_state_v1';
 
 export interface ScheduleManualMeetingInput {
@@ -38,13 +42,17 @@ export interface ScheduleManualMeetingInput {
   companyWebsite?: string;
   contactName?: string;
   contactEmail?: string;
+  attendees?: string[] | string;
   meetLink: string;
+  meetingMode?: 'google_meet' | 'instant_room';
   dateTime: string;
   timeZone: string;
   durationMinutes: number;
   purpose: string;
   agentRole: AgentRole;
+  language?: string;
   focusModule: string;
+  sendInviteEmail?: boolean;
 }
 
 interface AppContextValue {
@@ -57,8 +65,17 @@ interface AppContextValue {
   calendarSyncing: boolean;
   lastCalendarSyncAt: string | null;
   meetingLogs: MeetingEventLog[];
+  humanJoinRequests: HumanJoinRequestRecord[];
+  emailDispatches: EmailDispatchRecord[];
   notify: (message: string, variant?: ToastItem['variant']) => void;
   dismissToast: (id: string) => void;
+  resolveHumanJoinRequest: (
+    requestId: string,
+    decision: 'Accepted' | 'Declined',
+    actorName?: string
+  ) => Promise<HumanJoinRequestRecord | null>;
+  sendMeetingInvites: (meetingId: string, recipients?: string[] | string) => Promise<EmailDispatchRecord | null>;
+  sendMeetingReportEmail: (meetingId: string, recipients?: string[] | string) => Promise<EmailDispatchRecord | null>;
   signInWorkspace: (email?: string) => void;
   signOutWorkspace: () => void;
   toggleAgentStatus: () => void;
@@ -274,6 +291,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [calendarSyncing, setCalendarSyncing] = useState(false);
   const [lastCalendarSyncAt, setLastCalendarSyncAt] = useState<string | null>(null);
   const [meetingLogs, setMeetingLogs] = useState<MeetingEventLog[]>([]);
+  const [humanJoinRequests, setHumanJoinRequests] = useState<HumanJoinRequestRecord[]>([]);
+  const [emailDispatches, setEmailDispatches] = useState<EmailDispatchRecord[]>([]);
 
   useEffect(() => {
     try {
@@ -297,6 +316,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // Initialize Firebase Google Calendar Auth Listener
   useEffect(() => {
+    if (isGuestSessionActiveSync()) return;
     const unsub = initGoogleCalendarAuth(
       (user) => {
         setGoogleUser(user);
@@ -310,17 +330,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // Connect to Real WebSocket Server for authoritative Phase 2 meeting & session updates
   useEffect(() => {
+    if (isGuestSessionActiveSync()) return;
     const cleanup = createMeetingsWebSocket({
       onStatusChange: (connected) => setWsConnected(connected),
       onInit: (payload) => {
         setCalendarEvents(payload.calendarEvents);
         setMeetingLogs(payload.logs);
+        if (Array.isArray(payload.humanJoinRequests)) {
+          setHumanJoinRequests(payload.humanJoinRequests);
+        }
+        if (Array.isArray(payload.emailDispatches)) {
+          setEmailDispatches(payload.emailDispatches);
+        }
         setState((prev) => ({
           ...prev,
           meetings: payload.meetings,
           agent: {
             ...prev.agent,
             ...payload.agentConfig,
+          },
+          settings: {
+            ...prev.settings,
+            aiLanguage: payload.agentConfig?.preferredLanguage || prev.settings.aiLanguage,
           },
         }));
       },
@@ -353,6 +384,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setState((prev) => ({
           ...prev,
           agent: { ...prev.agent, ...agentConfig },
+          settings: {
+            ...prev.settings,
+            aiLanguage: agentConfig.preferredLanguage || prev.settings.aiLanguage,
+          },
         }));
       },
       onEmergencyStop: ({ count }) => {
@@ -362,6 +397,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             : 'Emergency stop activated. Automatic attendance has been paused.',
           'error'
         );
+      },
+      onHumanRequested: (request) => {
+        setHumanJoinRequests((prev) => [request, ...prev.filter((r) => r.id !== request.id)].slice(0, 40));
+      },
+      onHumanRequestResolved: (request) => {
+        setHumanJoinRequests((prev) => {
+          const exists = prev.some((r) => r.id === request.id);
+          return exists ? prev.map((r) => (r.id === request.id ? request : r)) : [request, ...prev];
+        });
+      },
+      onEmailDispatched: (dispatch) => {
+        setEmailDispatches((prev) => [dispatch, ...prev.filter((d) => d.id !== dispatch.id)].slice(0, 50));
       },
     });
     return cleanup;
@@ -653,7 +700,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           ],
         };
       });
-      notify(`MetaMate scheduled for ${res.meeting.company}.`, 'success');
+      if (res.emailDispatch) {
+        const d = res.emailDispatch;
+        setEmailDispatches((prev) => [d, ...prev.filter((x) => x.id !== d.id)].slice(0, 50));
+        notify(
+          d.deliveryStatus === 'Sent'
+            ? `Meeting scheduled & invite email sent to ${d.recipients.join(', ')}.`
+            : `Meeting scheduled & invite saved to Email Outbox (${d.recipients.join(', ') || 'No email'}).`,
+          'success'
+        );
+      } else {
+        notify(`MetaMate scheduled for ${res.meeting.company}.`, 'success');
+      }
       return res.meeting;
     },
     [notify, state.productKnowledge.modules]
@@ -987,12 +1045,86 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [notify]
   );
 
+  const resolveHumanJoinRequest = useCallback(
+    async (requestId: string, decision: 'Accepted' | 'Declined', actorName?: string) => {
+      try {
+        const res = await phase2Api.resolveHumanRequest(
+          requestId,
+          decision,
+          actorName || state.settings.fullName || 'Panel Center Specialist'
+        );
+        setHumanJoinRequests((prev) => prev.map((r) => (r.id === res.request.id ? res.request : r)));
+        return res.request;
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Could not update human join request.', 'error');
+        return null;
+      }
+    },
+    [notify, state.settings.fullName]
+  );
+
+  const sendMeetingInvites = useCallback(
+    async (meetingId: string, recipients?: string[] | string) => {
+      try {
+        const res = await phase2Api.sendMeetingInvites(
+          meetingId,
+          recipients,
+          state.settings.fullName || 'Workspace Operator'
+        );
+        const d = res.emailDispatch;
+        setEmailDispatches((prev) => [d, ...prev.filter((x) => x.id !== d.id)].slice(0, 50));
+        notify(
+          d.deliveryStatus === 'Sent'
+            ? `Invite email sent to ${d.recipients.join(', ')}.`
+            : `Invite email queued in Workspace Outbox (${d.recipients.join(', ') || 'No recipients'}).`,
+          'success'
+        );
+        return d;
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Unable to send invite emails.', 'error');
+        return null;
+      }
+    },
+    [notify, state.settings.fullName]
+  );
+
+  const sendMeetingReportEmail = useCallback(
+    async (meetingId: string, recipients?: string[] | string) => {
+      try {
+        const res = await phase2Api.sendMeetingReportEmail(
+          meetingId,
+          recipients,
+          state.settings.fullName || 'Workspace Operator'
+        );
+        const d = res.emailDispatch;
+        setEmailDispatches((prev) => [d, ...prev.filter((x) => x.id !== d.id)].slice(0, 50));
+        notify(
+          d.deliveryStatus === 'Sent'
+            ? `Post-meeting report emailed to ${d.recipients.join(', ')}.`
+            : `Post-meeting report saved to Workspace Outbox (${d.recipients.join(', ') || 'No recipients'}).`,
+          'success'
+        );
+        return d;
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Unable to email post-meeting report.', 'error');
+        return null;
+      }
+    },
+    [notify, state.settings.fullName]
+  );
+
   const updateSettings = useCallback(
     (patch: Partial<UserSettings>) => {
       setState((prev) => ({
         ...prev,
         settings: { ...prev.settings, ...patch },
+        agent: patch.aiLanguage
+          ? { ...prev.agent, preferredLanguage: patch.aiLanguage }
+          : prev.agent,
       }));
+      if (patch.aiLanguage) {
+        phase2Api.updateAgentSettings({ preferredLanguage: patch.aiLanguage }).catch(() => {});
+      }
       notify('Workspace settings saved.', 'success');
     },
     [notify]
@@ -1035,8 +1167,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         calendarSyncing,
         lastCalendarSyncAt,
         meetingLogs,
+        humanJoinRequests,
+        emailDispatches,
         notify,
         dismissToast,
+        resolveHumanJoinRequest,
+        sendMeetingInvites,
+        sendMeetingReportEmail,
         signInWorkspace,
         signOutWorkspace,
         toggleAgentStatus,

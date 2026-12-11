@@ -140,16 +140,77 @@ export interface Meeting {
   agentRole: AgentRole;
   focusModule: string;
   purpose?: string;
-  source?: 'manual' | 'google_calendar';
+  source?: 'manual' | 'google_calendar' | 'live_room' | 'live_console';
   calendarEventId?: string | null;
   autoAttend?: boolean;
   humanApproved?: boolean;
-  executionMode?: 'cloud_scheduler' | 'local_playwright';
+  executionMode?: 'cloud_scheduler' | 'local_playwright' | 'metamate_live_room' | 'gemini_live_bridge';
   startedAt?: string | null;
   endedAt?: string | null;
   lastError?: string | null;
   briefing?: PreMeetingBriefing | null;
   notes?: string;
+  language?: string;
+}
+
+export const SPEECH_LANGUAGES = [
+  'English (US)',
+  'English (UK)',
+  'Spanish',
+  'French',
+  'German',
+  'Hindi',
+  'Telugu',
+  'Tamil',
+  'Portuguese',
+  'Japanese',
+  'Korean',
+  'Mandarin Chinese',
+  'Arabic',
+  'Auto-Match Participant Language',
+] as const;
+
+export type SpeechLanguage = (typeof SPEECH_LANGUAGES)[number];
+
+export interface EmailDispatchRecord {
+  id: string;
+  meetingId: string;
+  emailType: 'meeting_invite' | 'meeting_report' | 'human_alert';
+  recipients: string[];
+  subject: string;
+  bodyText: string;
+  bodyHtml: string;
+  deliveryStatus: 'Sent' | 'Queued (SMTP Not Configured)' | 'Failed';
+  transportMode: 'smtp' | 'workspace_outbox';
+  providerMessageId: string | null;
+  errorMessage: string | null;
+  createdAt: string;
+}
+
+export interface HumanJoinRequestRecord {
+  id: string;
+  meetingId: string;
+  roomCode: string;
+  meetingTitle: string;
+  company: string;
+  requestedBy: string;
+  reason: 'human_requested' | 'technical_escalation';
+  topicSummary: string;
+  status: 'Ringing' | 'Accepted' | 'Declined' | 'Ended';
+  acceptedBy: string | null;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
+export interface SpecialistAgentState {
+  active: boolean;
+  agentName: string;
+  role: string;
+  specialty: string;
+  voiceName: string;
+  triggeredTopic: string;
+  triggeredBy: string;
+  joinedAt: string | null;
 }
 
 export interface ProductModule {
@@ -215,9 +276,16 @@ export interface ReportItem {
 export interface IntegrationItem {
   id: string;
   name: string;
-  category: 'Calendar' | 'Conferencing' | 'CRM' | 'Messaging' | 'Knowledge';
+  category:
+    | 'Calendar'
+    | 'Conferencing'
+    | 'CRM'
+    | 'Messaging'
+    | 'Knowledge'
+    | 'Knowledge Management'
+    | 'Product Management';
   description: string;
-  phaseLabel: 'Live · Phase 2' | 'Local Runner · Phase 2' | 'Roadmap · Phase 3';
+  phaseLabel: 'Live · Phase 2' | 'Local Runner · Phase 2' | 'Roadmap · Phase 3' | 'Phase 3';
   waitlistRequested: boolean;
 }
 

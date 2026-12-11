@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import cookieParser from 'cookie-parser';
 import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -10,6 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   GEMINI_MODELS,
+  executeGeminiWithModelFallback,
   getAiUsageSummary,
   getTtsClient,
   initAiUsageTable,
@@ -69,6 +71,7 @@ import {
   listCrmLeads,
   listMeetingReports,
   listReportSchedules,
+  persistFallbackMeetingReport,
   runReportNow,
   updateAlertRule,
   updateAlertStatus,
@@ -78,15 +81,80 @@ import {
 import {
   AVAILABLE_LIVE_VOICES,
   MANDATORY_AI_INTRODUCTION,
+  SUPPORTED_SPEECH_LANGUAGES,
   attachGeminiLiveMeetingSocket,
+  endAllLiveBridgeSessions,
+  endLiveBridgeSessionByMeetingId,
+  normalizeSpeechLanguage,
+  registerBridgeMeetingNotifier,
 } from './server/liveMeetingBridge.ts';
 import { hasSavedBotProfile, resolveChromiumExecutablePath } from './server/playwrightMeetBot.ts';
 import {
   attachMeetRoomSocket,
   createInstantMeetRoom,
+  createRoomInviteToken,
+  endAllActiveMeetRooms,
+  endMeetRoomByMeetingId,
   getMeetRoom,
+  getOrRestoreMeetRoom,
+  initHumanEscalationTable,
+  listHumanJoinRequests,
+  normalizeRoomCodeSlug,
+  registerMeetRoomMeetingNotifier,
+  resolveHumanJoinRequest,
   serializeRoomState,
 } from './server/meetRoomServer.ts';
+import {
+  initMailerTables,
+  listEmailDispatches,
+  normalizeEmailList,
+  sendMeetingInviteEmail,
+  sendPostMeetingReportEmail,
+} from './server/mailer.ts';
+import {
+  INTEGRATION_ADAPTERS,
+  PHASE3_INTEGRATIONS,
+  getAllAvailableIntegrationPreferences,
+  getWaitlistCountsByIntegration,
+  initIntegrationTables,
+  isPhase3IntegrationId,
+  listIntegrationActivityLogs,
+  listWaitlistSubscriptions,
+  recordIntegrationActivity,
+  subscribeToPhase3Integration,
+  unsubscribeFromPhase3Integration,
+  updateAvailableIntegrationPreferences,
+  type AvailableIntegrationId,
+  type Phase3IntegrationId,
+} from './server/integrationsEngine.ts';
+import {
+  SESSION_COOKIE_NAME,
+  STATE_COOKIE_NAME,
+  consumeOAuthState,
+  createOAuthState,
+  getAppUrl,
+  isAllowedRequestOrigin,
+  removeOAuthSessionProvider,
+  renderOAuthCallbackHtml,
+  saveOAuthSessionProvider,
+} from './server/oauthHelpers.ts';
+import {
+  PHASE3_PROVIDER_SPECS,
+  buildProviderAuthorizationUrl,
+  completeProviderOAuthCallback,
+  createLinearIssueFromFeedback,
+  disconnectPhase3Provider,
+  dispatchCompletedMeetingToConnectedIntegrations,
+  importZoomMeetingIntoScheduler,
+  initPhase3ConnectionTables,
+  listPhase3Connections,
+  listSyncedItemsForProvider,
+  postBriefToSlack,
+  pushQualificationToSalesforce,
+  syncEngagementToHubSpot,
+  syncProviderResources,
+  updatePhase3ConnectionSettings,
+} from './server/phase3Adapters.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -330,6 +398,15 @@ db.exec(`
   );
 `);
 
+try {
+  const meetingCols = db.prepare(`PRAGMA table_info(meetings)`).all() as Array<{ name: string }>;
+  if (!meetingCols.some((c) => c.name === 'language')) {
+    db.exec(`ALTER TABLE meetings ADD COLUMN language TEXT NOT NULL DEFAULT 'English (US)'`);
+  }
+} catch (migErr) {
+  console.error('[MetaMate DB] Failed migrating meetings.language column:', migErr);
+}
+
 function nowIso(): string {
   return new Date().toISOString();
 }
@@ -547,7 +624,43 @@ function buildBriefingObject(
   };
 }
 
+function parseBriefingSafe(raw: unknown) {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(String(raw)) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== 'object' || Object.keys(parsed).length === 0) {
+      return null;
+    }
+    return {
+      ...parsed,
+      relevantModules: Array.isArray(parsed.relevantModules) ? parsed.relevantModules : [],
+      suggestedDiscussionPoints: Array.isArray(parsed.suggestedDiscussionPoints)
+        ? parsed.suggestedDiscussionPoints
+        : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
 function mapMeetingRow(row: Record<string, unknown>) {
+  const meetLink = String(row.meet_link);
+  let shareUrl: string | undefined;
+  if (meetLink.startsWith('/meet/')) {
+    const code = normalizeRoomCodeSlug(meetLink);
+    const token = createRoomInviteToken({
+      roomCode: code,
+      meetingId: String(row.id),
+      meetingTitle: String(row.title),
+      companyName: String(row.company),
+      role: String(row.agent_role || 'Sales Manager'),
+      language: normalizeSpeechLanguage(row.language),
+    });
+    const appOrigin = getAppUrl().replace(/\/+$/, '').replace('://ais-dev-', '://ais-pre-');
+    shareUrl = appOrigin
+      ? `${appOrigin}/meet/${code}?invite=${encodeURIComponent(token)}`
+      : `/meet/${code}?invite=${encodeURIComponent(token)}`;
+  }
   return {
     id: String(row.id),
     title: String(row.title),
@@ -557,13 +670,15 @@ function mapMeetingRow(row: Record<string, unknown>) {
     contactEmail: String(row.contact_email),
     organizer: String(row.organizer || ''),
     attendees: JSON.parse(String(row.attendees_json || '[]')),
-    meetLink: String(row.meet_link),
+    meetLink,
+    shareUrl,
     dateTime: String(row.date_time),
     timeZone: String(row.time_zone || 'UTC'),
     durationMinutes: Number(row.duration_minutes || 30),
     status: String(row.status),
     connectionStatus: String(row.connection_status || 'Idle'),
     agentRole: String(row.agent_role),
+    language: normalizeSpeechLanguage(row.language),
     focusModule: String(row.focus_module),
     purpose: String(row.purpose || ''),
     source: String(row.source || 'manual'),
@@ -574,7 +689,7 @@ function mapMeetingRow(row: Record<string, unknown>) {
     startedAt: row.started_at ? String(row.started_at) : null,
     endedAt: row.ended_at ? String(row.ended_at) : null,
     lastError: row.last_error ? String(row.last_error) : null,
-    briefing: row.briefing_json ? JSON.parse(String(row.briefing_json)) : null,
+    briefing: parseBriefingSafe(row.briefing_json),
     notes: String(row.notes || ''),
   };
 }
@@ -672,6 +787,16 @@ function getMeetingById(id: string) {
   return row ? mapMeetingRow(row) : null;
 }
 
+registerMeetRoomMeetingNotifier((meetingId) => {
+  const m = getMeetingById(meetingId);
+  if (m) broadcastWs('meeting:updated', m);
+});
+
+registerBridgeMeetingNotifier((meetingId) => {
+  const m = getMeetingById(meetingId);
+  if (m) broadcastWs('meeting:updated', m);
+});
+
 function hasActiveDuplicateSession(normalizedMeetLink: string, excludeMeetingId?: string): boolean {
   const rows = db
     .prepare(
@@ -694,6 +819,28 @@ function launchMeetingSession(meetingId: string, triggerSource: 'scheduler' | 'm
   }
   if (meeting.status === 'In Progress' || activeSessionTimers.has(meetingId)) {
     return { ok: false, status: 409, error: 'A session for this meeting is already active (duplicate session prevented).' };
+  }
+
+  const isInstantRoomLink = /^\/meet\/[a-z0-9-]+$/i.test((meeting.meetLink || '').trim());
+  if (isInstantRoomLink) {
+    const settings = getAgentSettingsRow();
+    createInstantMeetRoom(db, {
+      meetingName: meeting.title,
+      companyId: 'co-metamate-self',
+      agentRole: meeting.agentRole || settings.role,
+      voiceName: 'Kore',
+      language: meeting.language || settings.preferredLanguage,
+      scheduledMeetingId: meeting.id,
+    });
+    logMeetingEvent(
+      meetingId,
+      'browser_launched',
+      `Activated MetaMate Instant Live Room (${meeting.meetLink}) for ${meeting.company}.`,
+      'success'
+    );
+    const updated = getMeetingById(meetingId);
+    broadcastWs('meeting:updated', updated);
+    return { ok: true, status: 200, meeting: updated };
   }
 
   const validation = validateGoogleMeetUrl(meeting.meetLink);
@@ -798,6 +945,19 @@ function launchMeetingSession(meetingId: string, triggerSource: 'scheduler' | 'm
       'success'
     );
     broadcastWs('meeting:updated', getMeetingById(meetingId));
+    void endMeetRoomByMeetingId(db, meetingId, broadcastWs, {
+      endedBy: 'Scheduler Max Duration',
+      reason: `Meeting finished automatically after authorized duration (${maxMinutes} min).`,
+      dbStatus: 'Completed',
+      connectionStatus: 'Ended',
+      generateReport: false,
+    });
+    endLiveBridgeSessionByMeetingId(
+      meetingId,
+      'Scheduler Max Duration',
+      `Meeting finished automatically after authorized duration (${maxMinutes} min).`,
+      'Completed'
+    );
   }, maxMinutes * 60 * 1000);
 
   activeSessionTimers.set(meetingId, [tWaiting, tAdmitted, tAutoEnd]);
@@ -810,6 +970,12 @@ function stopMeetingSession(meetingId: string, reason: 'manual_stop' | 'emergenc
   if (!cur) return null;
   const nextStatus = cur.status === 'In Progress' ? 'Completed' : cur.status;
   const nextConn = reason === 'emergency_disconnect' ? 'Disconnected' : 'Ended';
+  const endedBy = reason === 'emergency_disconnect' ? 'Emergency Disconnect' : 'Workspace Operator';
+  const endReason =
+    reason === 'emergency_disconnect'
+      ? 'Meeting finished — terminated via Emergency Disconnect.'
+      : 'Meeting finished — stopped by operator.';
+
   db.prepare('UPDATE meetings SET status = ?, connection_status = ?, ended_at = ? WHERE id = ?').run(
     nextStatus,
     nextConn,
@@ -824,6 +990,22 @@ function stopMeetingSession(meetingId: string, reason: 'manual_stop' | 'emergenc
       : `Agent session manually stopped for ${cur.company}.`,
     'warning'
   );
+
+  // Immediately reflect finished status to all connected live room & console participants
+  void endMeetRoomByMeetingId(db, meetingId, broadcastWs, {
+    endedBy,
+    reason: endReason,
+    dbStatus: nextStatus === 'Cancelled' ? 'Cancelled' : 'Completed',
+    connectionStatus: nextConn,
+    generateReport: false,
+  });
+  endLiveBridgeSessionByMeetingId(
+    meetingId,
+    endedBy,
+    endReason,
+    nextStatus === 'Cancelled' ? 'Cancelled' : 'Completed'
+  );
+
   const updated = getMeetingById(meetingId);
   broadcastWs('meeting:updated', updated);
   return updated;
@@ -928,9 +1110,29 @@ async function createServer() {
   initDemoAndHitlTables(db);
   initLiveIntelligenceTables(db);
   initPhase4Tables(db);
+  initMailerTables(db);
+  initHumanEscalationTable(db);
+  initIntegrationTables(db);
+  initPhase3ConnectionTables(db);
 
   const app = express();
+  // Trust Nginx proxy headers so Secure SameSite=None OAuth cookies emit cleanly inside AI Studio iframe
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '12mb' }));
+  app.use(cookieParser());
+
+  const getShareableAppOrigin = (req: express.Request): string => {
+    const envOrigin = getAppUrl();
+    if (envOrigin && !envOrigin.includes('localhost:3000')) {
+      return envOrigin.replace('://ais-dev-', '://ais-pre-');
+    }
+    const xfHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+    const xfProto = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
+    if (xfHost && !xfHost.startsWith('localhost')) {
+      return `${xfProto}://${xfHost}`.replace('://ais-dev-', '://ais-pre-');
+    }
+    return envOrigin || `${req.protocol}://${req.get('host')}`;
+  };
 
   const getRequestRole = (req: express.Request): string => {
     const raw = String(req.headers['x-metamate-role'] || 'Admin').trim();
@@ -1113,6 +1315,14 @@ async function createServer() {
         `Synchronized ${events.length} upcoming Google Calendar event(s) (${meetCount} with Google Meet links).`,
         'success'
       );
+      recordIntegrationActivity(db, {
+        integrationId: 'google_calendar',
+        integrationName: 'Google Calendar',
+        action: 'Calendar Synchronized',
+        status: 'success',
+        detail: `Synced ${events.length} upcoming event(s) (${meetCount} with Google Meet URLs) using read-only OAuth scope.`,
+        actor: 'Google OAuth Session',
+      });
       broadcastWs('calendar:synced', { events, syncedAt });
       res.json({ events, syncedAt, meetCount });
     } catch (err) {
@@ -1189,14 +1399,15 @@ async function createServer() {
           introTemplate: settings.introductionMessage,
         });
 
+        const language = normalizeSpeechLanguage(settings.preferredLanguage);
         db.prepare(
           `INSERT INTO meetings (
             id, title, company, company_website, contact_name, contact_email, organizer,
             attendees_json, meet_link, normalized_meet_link, date_time, time_zone,
-            duration_minutes, status, connection_status, agent_role, focus_module,
+            duration_minutes, status, connection_status, agent_role, language, focus_module,
             purpose, source, calendar_event_id, auto_attend, human_approved,
             execution_mode, briefing_json, notes, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Scheduled', 'Idle', ?, ?, ?, 'google_calendar', ?, 1, ?, 'cloud_scheduler', ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Scheduled', 'Idle', ?, ?, ?, ?, 'google_calendar', ?, 1, ?, 'cloud_scheduler', ?, ?, ?)`
         ).run(
           meetingId,
           calEvent.title,
@@ -1212,6 +1423,7 @@ async function createServer() {
           calEvent.timeZone,
           durationMinutes,
           String(agentRole || settings.role),
+          language,
           'Core Product Walkthrough',
           calEvent.description.slice(0, 300) || calEvent.title,
           calEvent.id,
@@ -1227,6 +1439,11 @@ async function createServer() {
           `Scheduled MetaMate attendance for Google Calendar event "${calEvent.title}".`,
           'success'
         );
+
+        const createdForInvite = getMeetingById(meetingId);
+        if (createdForInvite) {
+          void sendMeetingInviteEmail(db, createdForInvite, broadcastWs);
+        }
       }
 
       db.prepare(
@@ -1259,6 +1476,14 @@ async function createServer() {
       'Google Calendar disconnected and synced event cache cleared.',
       'info'
     );
+    recordIntegrationActivity(db, {
+      integrationId: 'google_calendar',
+      integrationName: 'Google Calendar',
+      action: 'Account Disconnected',
+      status: 'info',
+      detail: 'Revoked active session token reference and cleared synced Google Calendar event cache.',
+      actor: 'Workspace Operator',
+    });
     broadcastWs('calendar:synced', { events: [], syncedAt: null });
     res.json({ ok: true });
   });
@@ -1300,15 +1525,22 @@ async function createServer() {
     const body = req.body || {};
     const title = String(body.title || '').trim();
     const company = String(body.company || '').trim();
-    const meetLink = String(body.meetLink || '').trim();
+    const rawMeetLink = String(body.meetLink || '').trim();
+    const meetingMode = body.meetingMode === 'instant_room' || !rawMeetLink ? 'instant_room' : 'google_meet';
     const dateTime = String(body.dateTime || '').trim();
     const timeZone = String(body.timeZone || 'UTC').trim();
     const purpose = String(body.purpose || '').trim();
-    const agentRole = String(body.agentRole || 'Sales Manager').trim();
+    const settings = getAgentSettingsRow();
+    const agentRole = String(body.agentRole || settings.role || 'Sales Manager').trim();
+    const language = normalizeSpeechLanguage(body.language || settings.preferredLanguage);
     const durationMinutes = Math.min(180, Math.max(10, Number(body.durationMinutes) || 30));
     const companyWebsite = String(body.companyWebsite || '').trim();
     const contactName = String(body.contactName || `${company} Team`).trim();
     const contactEmail = String(body.contactEmail || '').trim();
+    const attendeesList = normalizeEmailList([
+      contactEmail,
+      Array.isArray(body.attendees) ? body.attendees : typeof body.attendees === 'string' ? body.attendees : [],
+    ]);
     const focusModule = String(body.focusModule || 'Automated Revenue Routing').trim();
 
     if (!title || !company || !dateTime) {
@@ -1316,20 +1548,27 @@ async function createServer() {
       return;
     }
 
-    const validation = validateGoogleMeetUrl(meetLink);
-    if (!validation.valid) {
-      res.status(400).json({ error: validation.reason });
-      return;
+    let finalMeetLink = '';
+    let executionMode = 'cloud_scheduler';
+    if (meetingMode === 'instant_room') {
+      const seg = (len: number) => crypto.randomBytes(len).toString('hex').slice(0, len);
+      finalMeetLink = `/meet/mm-${seg(4)}-${seg(4)}`;
+      executionMode = 'metamate_live_room';
+    } else {
+      const validation = validateGoogleMeetUrl(rawMeetLink);
+      if (!validation.valid) {
+        res.status(400).json({ error: validation.reason });
+        return;
+      }
+      if (hasActiveDuplicateSession(validation.normalizedUrl)) {
+        res.status(409).json({
+          error: 'Duplicate meeting prevented: an active or scheduled session already exists for this Google Meet URL.',
+        });
+        return;
+      }
+      finalMeetLink = validation.normalizedUrl;
     }
 
-    if (hasActiveDuplicateSession(validation.normalizedUrl)) {
-      res.status(409).json({
-        error: 'Duplicate meeting prevented: an active or scheduled session already exists for this Google Meet URL.',
-      });
-      return;
-    }
-
-    const settings = getAgentSettingsRow();
     const id = `mtg-${crypto.randomUUID().slice(0, 8)}`;
     const siteInfo = await inspectCompanyWebsiteSafe(companyWebsite);
     const briefing = buildBriefingObject(id, {
@@ -1348,42 +1587,68 @@ async function createServer() {
       `INSERT INTO meetings (
         id, title, company, company_website, contact_name, contact_email, organizer,
         attendees_json, meet_link, normalized_meet_link, date_time, time_zone,
-        duration_minutes, status, connection_status, agent_role, focus_module,
+        duration_minutes, status, connection_status, agent_role, language, focus_module,
         purpose, source, calendar_event_id, auto_attend, human_approved,
         execution_mode, briefing_json, notes, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, 'Scheduled', 'Idle', ?, ?, ?, 'manual', NULL, 1, ?, 'cloud_scheduler', ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Scheduled', 'Idle', ?, ?, ?, ?, 'manual', NULL, 1, ?, ?, ?, ?, ?)`
     ).run(
       id,
       title,
       company,
       siteInfo.normalizedUrl || companyWebsite,
       contactName,
-      contactEmail,
-      'Manual Entry',
-      validation.normalizedUrl,
-      validation.normalizedUrl,
+      contactEmail || attendeesList[0] || '',
+      'MetaMate Scheduler',
+      JSON.stringify(attendeesList),
+      finalMeetLink,
+      finalMeetLink,
       dateTime,
       timeZone,
       durationMinutes,
       agentRole,
+      language,
       focusModule,
       purpose,
       settings.requireHumanApproval ? 0 : 1,
+      executionMode,
       JSON.stringify(briefing),
-      purpose || `Scheduled manual session for ${company}`,
+      purpose || `Scheduled session for ${company} (${language})`,
       nowIso()
     );
 
     logMeetingEvent(
       id,
       'session_scheduled',
-      `Scheduled MetaMate (${agentRole}) for "${title}" with ${company} at ${dateTime} (${timeZone}).`,
+      `Scheduled MetaMate (${agentRole} · ${language}) for "${title}" with ${company} at ${dateTime} (${timeZone}).`,
       'success'
     );
 
-    const created = getMeetingById(id);
+    const created = getMeetingById(id)!;
     broadcastWs('meeting:updated', created);
-    res.status(201).json({ meeting: created });
+
+    let emailDispatch = null;
+    if (body.sendInviteEmail !== false) {
+      const shareOrigin = getShareableAppOrigin(req);
+      let joinUrlOverride: string | undefined;
+      if (created.meetLink.startsWith('/meet/')) {
+        const roomSlug = normalizeRoomCodeSlug(created.meetLink);
+        const token = createRoomInviteToken({
+          roomCode: roomSlug,
+          meetingId: created.id,
+          meetingTitle: created.title,
+          companyName: created.company,
+          role: created.agentRole,
+          language: created.language,
+        });
+        joinUrlOverride = `${shareOrigin}/meet/${roomSlug}?invite=${encodeURIComponent(token)}`;
+      }
+      emailDispatch = await sendMeetingInviteEmail(db, created, broadcastWs, {
+        originUrl: shareOrigin,
+        joinUrlOverride,
+      });
+    }
+
+    res.status(201).json({ meeting: created, emailDispatch });
   });
 
   app.patch('/api/meetings/:id', (req, res) => {
@@ -1406,6 +1671,14 @@ async function createServer() {
         `UPDATE meetings SET status = 'Cancelled', connection_status = 'Idle', auto_attend = 0, ended_at = ? WHERE id = ?`
       ).run(nowIso(), id);
       logMeetingEvent(id, 'meeting_cancelled', `Cancelled scheduled attendance for "${existing.title}".`, 'warning');
+      void endMeetRoomByMeetingId(db, id, broadcastWs, {
+        endedBy: 'Workspace Operator',
+        reason: `Meeting "${existing.title}" was cancelled.`,
+        dbStatus: 'Cancelled',
+        connectionStatus: 'Ended',
+        generateReport: false,
+      });
+      endLiveBridgeSessionByMeetingId(id, 'Workspace Operator', `Meeting "${existing.title}" was cancelled.`, 'Cancelled');
     } else {
       db.prepare('UPDATE meetings SET status = ?, human_approved = ?, auto_attend = ? WHERE id = ?').run(
         nextStatus,
@@ -1413,6 +1686,16 @@ async function createServer() {
         nextAutoAttend,
         id
       );
+      if (nextStatus === 'Completed' && existing.status !== 'Completed') {
+        void endMeetRoomByMeetingId(db, id, broadcastWs, {
+          endedBy: 'Workspace Operator',
+          reason: `Meeting "${existing.title}" finished.`,
+          dbStatus: 'Completed',
+          connectionStatus: 'Ended',
+          generateReport: false,
+        });
+        endLiveBridgeSessionByMeetingId(id, 'Workspace Operator', `Meeting "${existing.title}" finished.`, 'Completed');
+      }
     }
 
     const updated = getMeetingById(id);
@@ -1420,9 +1703,24 @@ async function createServer() {
 
     // Phase 4 Module 1: Automatically generate post-meeting report on completion
     if (nextStatus === 'Completed' && existing.status !== 'Completed') {
-      generateMeetingReportWithGemini(db, id, broadcastWs).catch((err) => {
-        console.error('[MetaMate Phase 4] Auto meeting report generation error:', err);
-      });
+      generateMeetingReportWithGemini(db, id, broadcastWs)
+        .catch(() => persistFallbackMeetingReport(db, id, broadcastWs))
+        .then((report) => {
+          if (report && updated) {
+            void dispatchCompletedMeetingToConnectedIntegrations(db, {
+              meetingId: id,
+              reportId: report.id,
+              actor: 'MetaMate Auto-Reporter',
+            });
+            return sendPostMeetingReportEmail(db, updated, report, broadcastWs, {
+              actor: 'MetaMate Auto-Reporter',
+            });
+          }
+          return null;
+        })
+        .catch((err) => {
+          console.error('[MetaMate Phase 4] Auto meeting report error:', err);
+        });
     }
 
     res.json({ meeting: updated });
@@ -1431,6 +1729,14 @@ async function createServer() {
   app.delete('/api/meetings/:id', (req, res) => {
     const { id } = req.params;
     clearSessionTimers(id);
+    void endMeetRoomByMeetingId(db, id, broadcastWs, {
+      endedBy: 'Workspace Operator',
+      reason: 'Meeting removed by host.',
+      dbStatus: 'Cancelled',
+      connectionStatus: 'Ended',
+      generateReport: false,
+    });
+    endLiveBridgeSessionByMeetingId(id, 'Workspace Operator', 'Meeting removed by host.', 'Cancelled');
     db.prepare('DELETE FROM meetings WHERE id = ?').run(id);
     broadcastWs('meeting:deleted', { id });
     res.json({ ok: true });
@@ -1516,6 +1822,8 @@ async function createServer() {
       const m = stopMeetingSession(row.id, 'emergency_disconnect');
       if (m) stopped.push(m);
     }
+    void endAllActiveMeetRooms(db, broadcastWs, 'Emergency Disconnect');
+    endAllLiveBridgeSessions('Emergency Disconnect');
     db.prepare('UPDATE agent_settings SET auto_attend_enabled = 0, updated_at = ? WHERE id = 1').run(
       nowIso()
     );
@@ -2109,9 +2417,175 @@ async function createServer() {
       virtualAudioRoutingAvailable: serverPlaywrightReady,
       browserMediaBridgeAvailable: true,
       availableVoices: AVAILABLE_LIVE_VOICES,
+      availableLanguages: SUPPORTED_SPEECH_LANGUAGES,
       mandatoryIntroduction: MANDATORY_AI_INTRODUCTION,
       recommendedLocalBackendUrl: 'http://127.0.0.1:8000',
       timestamp: nowIso(),
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // EMAIL DISPATCHES & PANEL CENTER HUMAN ESCALATION ENDPOINTS
+  // -------------------------------------------------------------------------
+  app.get('/api/emails', (req, res) => {
+    const meetingId = typeof req.query.meetingId === 'string' ? req.query.meetingId : undefined;
+    res.json({ emails: listEmailDispatches(db, meetingId, 60) });
+  });
+
+  app.post('/api/meetings/:id/send-invites', async (req, res) => {
+    const meeting = getMeetingById(req.params.id);
+    if (!meeting) {
+      res.status(404).json({ error: 'Meeting not found.' });
+      return;
+    }
+    const extraRecipients = normalizeEmailList([
+      Array.isArray(req.body?.recipients)
+        ? req.body.recipients
+        : typeof req.body?.recipients === 'string'
+          ? req.body.recipients
+          : [],
+    ]);
+    const shareOrigin = getShareableAppOrigin(req);
+    let joinUrlOverride: string | undefined;
+    if (meeting.meetLink.startsWith('/meet/')) {
+      const roomSlug = normalizeRoomCodeSlug(meeting.meetLink);
+      const token = createRoomInviteToken({
+        roomCode: roomSlug,
+        meetingId: meeting.id,
+        meetingTitle: meeting.title,
+        companyName: meeting.company,
+        role: meeting.agentRole,
+        language: meeting.language,
+      });
+      joinUrlOverride = `${shareOrigin}/meet/${roomSlug}?invite=${encodeURIComponent(token)}`;
+    }
+    const dispatch = await sendMeetingInviteEmail(db, meeting, broadcastWs, {
+      extraRecipients,
+      originUrl: shareOrigin,
+      joinUrlOverride,
+      actor: String(req.body?.actor || 'Workspace Operator'),
+    });
+    res.json({ emailDispatch: dispatch });
+  });
+
+  app.post('/api/meetings/:id/send-report-email', async (req, res) => {
+    const meeting = getMeetingById(req.params.id);
+    if (!meeting) {
+      res.status(404).json({ error: 'Meeting not found.' });
+      return;
+    }
+    try {
+      const existingReports = listMeetingReports(db);
+      let report = existingReports.find((r) => r.meetingId === meeting.id);
+      if (!report) {
+        try {
+          report = await generateMeetingReportWithGemini(db, meeting.id, broadcastWs);
+        } catch {
+          report = persistFallbackMeetingReport(db, meeting.id, broadcastWs);
+        }
+      }
+      const extraRecipients = normalizeEmailList([
+        Array.isArray(req.body?.recipients)
+          ? req.body.recipients
+          : typeof req.body?.recipients === 'string'
+            ? req.body.recipients
+            : [],
+      ]);
+      const dispatch = await sendPostMeetingReportEmail(db, meeting, report, broadcastWs, {
+        extraRecipients,
+        actor: String(req.body?.actor || 'Workspace Operator'),
+      });
+      res.json({ report, emailDispatch: dispatch });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to send post-meeting report email.',
+      });
+    }
+  });
+
+  app.get('/api/human-requests', (_req, res) => {
+    res.json({ requests: listHumanJoinRequests(db, 40) });
+  });
+
+  app.post('/api/human-requests/:id/resolve', (req, res) => {
+    const decision = req.body?.decision === 'Declined' ? 'Declined' : 'Accepted';
+    const actorName = String(req.body?.actorName || 'Panel Center Specialist').trim();
+    const updated = resolveHumanJoinRequest(db, req.params.id, decision, actorName, broadcastWs);
+    if (!updated) {
+      res.status(404).json({ error: 'Human join request not found.' });
+      return;
+    }
+    res.json({ request: updated });
+  });
+
+  app.post('/api/live-console/launch-scheduled', (req, res) => {
+    const meetingId = String(req.body?.meetingId || '').trim();
+    if (!meetingId) {
+      res.status(400).json({ error: 'meetingId is required.' });
+      return;
+    }
+    const meeting = getMeetingById(meetingId);
+    if (!meeting) {
+      res.status(404).json({ error: 'Scheduled meeting not found.' });
+      return;
+    }
+
+    const settings = getAgentSettingsRow();
+    const role = ROLE_STRATEGIES[String(req.body?.agentRole || meeting.agentRole || '')]
+      ? String(req.body?.agentRole || meeting.agentRole)
+      : 'Sales Manager';
+    const language = normalizeSpeechLanguage(
+      req.body?.language || meeting.language || settings.preferredLanguage
+    );
+    const voiceName = String(req.body?.voiceName || 'Kore').trim();
+    const companyId = String(req.body?.companyId || 'co-metamate-self').trim();
+
+    const isGoogleMeet = /^https:\/\/meet\.google\.com\//i.test(meeting.meetLink || '');
+    if (isGoogleMeet && req.body?.mode !== 'instant_room') {
+      const validation = validateGoogleMeetUrl(meeting.meetLink);
+      if (!validation.valid) {
+        res.status(400).json({ error: validation.reason || 'Invalid scheduled Google Meet URL.' });
+        return;
+      }
+      db.prepare(
+        `UPDATE meetings SET status = 'In Progress', connection_status = 'Awaiting Media Bridge', agent_role = ?, language = ?, started_at = COALESCE(started_at, ?) WHERE id = ?`
+      ).run(role, language, nowIso(), meeting.id);
+      const updated = getMeetingById(meeting.id);
+      broadcastWs('meeting:updated', updated);
+      res.json({
+        mode: 'google_meet',
+        meeting: updated,
+        normalizedUrl: validation.normalizedUrl,
+        meetingCode: validation.meetingCode,
+        role,
+        language,
+        voiceName,
+      });
+      return;
+    }
+
+    const room = createInstantMeetRoom(db, {
+      meetingName: meeting.title,
+      companyId,
+      agentRole: role,
+      voiceName,
+      language,
+      scheduledMeetingId: meeting.id,
+    });
+    const updated = getMeetingById(meeting.id);
+    broadcastWs('meeting:updated', updated);
+    const roomState = serializeRoomState(room);
+    res.json({
+      mode: 'instant_room',
+      roomCode: room.roomCode,
+      roomPath: `/meet/${room.roomCode}`,
+      shareUrl: `${getShareableAppOrigin(req)}/meet/${room.roomCode}?invite=${encodeURIComponent(roomState.inviteToken)}`,
+      meetingId: room.meetingId,
+      meeting: updated,
+      room: roomState,
+      role,
+      language,
+      voiceName,
     });
   });
 
@@ -2193,32 +2667,563 @@ async function createServer() {
   // -------------------------------------------------------------------------
   // INSTANT METAMATE LIVE MEETING ROOMS (Multi-Participant WebRTC + Live AI)
   // -------------------------------------------------------------------------
-  app.post('/api/meet-rooms', (req, res) => {
+  app.post('/api/meet-rooms', async (req, res) => {
     const body = req.body || {};
+    const settings = getAgentSettingsRow();
     const room = createInstantMeetRoom(db, {
       meetingName: String(body.meetingName || 'Live Product Demonstration'),
       companyId: String(body.companyId || 'co-metamate-self'),
-      agentRole: String(body.agentRole || 'Sales Manager'),
+      agentRole: String(body.agentRole || settings.role || 'Sales Manager'),
       voiceName: String(body.voiceName || 'Kore'),
+      language: normalizeSpeechLanguage(body.language || settings.preferredLanguage),
+      scheduledMeetingId: body.scheduledMeetingId ? String(body.scheduledMeetingId) : undefined,
+      contactName: body.contactName ? String(body.contactName) : undefined,
+      contactEmail: body.contactEmail ? String(body.contactEmail) : undefined,
+      attendees: Array.isArray(body.attendees)
+        ? body.attendees.map(String)
+        : typeof body.attendees === 'string'
+          ? normalizeEmailList([body.attendees])
+          : [],
     });
     const createdMeeting = getMeetingById(room.meetingId);
     broadcastWs('meeting:updated', createdMeeting);
+
+    const roomState = serializeRoomState(room);
+    const shareOrigin = getShareableAppOrigin(req);
+    const signedShareUrl = `${shareOrigin}/meet/${room.roomCode}?invite=${encodeURIComponent(roomState.inviteToken)}`;
+    let emailDispatch = null;
+    if (createdMeeting && (body.sendInvites || body.contactEmail || (Array.isArray(body.attendees) && body.attendees.length > 0))) {
+      emailDispatch = await sendMeetingInviteEmail(db, createdMeeting, broadcastWs, {
+        originUrl: shareOrigin,
+        joinUrlOverride: signedShareUrl,
+        actor: 'Live Meeting Console',
+      });
+    }
+
     res.status(201).json({
       roomCode: room.roomCode,
       roomPath: `/meet/${room.roomCode}`,
+      shareUrl: signedShareUrl,
       meetingId: room.meetingId,
       meeting: createdMeeting,
-      room: serializeRoomState(room),
+      room: roomState,
+      emailDispatch,
     });
   });
 
   app.get('/api/meet-rooms/:code', (req, res) => {
-    const room = getMeetRoom(req.params.code);
+    const inviteToken = typeof req.query.invite === 'string' ? req.query.invite : undefined;
+    const { room } = getOrRestoreMeetRoom(req.params.code, db, inviteToken);
     if (!room) {
       res.status(404).json({ error: 'Meeting room not found or expired.' });
       return;
     }
     res.json({ room: serializeRoomState(room) });
+  });
+
+  // -------------------------------------------------------------------------
+  // PHASE 3 ENTERPRISE INTEGRATIONS CENTER & ROADMAP NOTIFICATIONS
+  // -------------------------------------------------------------------------
+  app.get('/api/integrations', (req, res) => {
+    const emailQuery = typeof req.query.email === 'string' ? req.query.email : undefined;
+    const preferences = getAllAvailableIntegrationPreferences(db);
+    const calCountRow = db.prepare('SELECT COUNT(*) as cnt FROM calendar_events').get() as {
+      cnt: number;
+    };
+    const latestCalRow = db
+      .prepare('SELECT synced_at FROM calendar_events ORDER BY synced_at DESC LIMIT 1')
+      .get() as { synced_at?: string } | undefined;
+    const settings = getAgentSettingsRow();
+    const smtpConfigured = Boolean(
+      process.env.SMTP_HOST?.trim() &&
+        process.env.SMTP_USER?.trim() &&
+        process.env.SMTP_PASS?.trim()
+    );
+    const emailCounts = db
+      .prepare('SELECT COUNT(*) as cnt FROM email_dispatches')
+      .get() as { cnt: number };
+
+    const countsByIntegration = getWaitlistCountsByIntegration(db);
+
+    const availableIntegrations = [
+      {
+        id: 'google_calendar' as const,
+        name: INTEGRATION_ADAPTERS.google_calendar.name,
+        category: INTEGRATION_ADAPTERS.google_calendar.category,
+        description:
+          'Least-privilege OAuth 2.0 connection that syncs calendar events, detects Google Meet links, and imports approved meetings.',
+        authType: 'OAuth 2.0',
+        minimumScopes: [...INTEGRATION_ADAPTERS.google_calendar.minimumScopes],
+        capabilities: INTEGRATION_ADAPTERS.google_calendar.getCapabilities(),
+        operational: true,
+        syncedEventCount: Number(calCountRow.cnt || 0),
+        lastSyncedAt: latestCalRow?.synced_at ? String(latestCalRow.synced_at) : null,
+        preferences: preferences.google_calendar,
+      },
+      {
+        id: 'google_meet' as const,
+        name: INTEGRATION_ADAPTERS.google_meet.name,
+        category: INTEGRATION_ADAPTERS.google_meet.category,
+        description:
+          'Real-time conference execution via domain-allowlisted Google Meet sessions and instant MetaMate browser rooms.',
+        authType: 'Domain Allowlist & Bridge',
+        minimumScopes: [...INTEGRATION_ADAPTERS.google_meet.minimumScopes],
+        capabilities: INTEGRATION_ADAPTERS.google_meet.getCapabilities(),
+        operational: true,
+        autoAttendEnabled: settings.autoAttendEnabled,
+        requireHumanApproval: settings.requireHumanApproval,
+        maxDurationMinutes: settings.maxDurationMinutes,
+        playwrightReady: Boolean(resolveChromiumExecutablePath()),
+        preferences: preferences.google_meet,
+      },
+      {
+        id: 'workspace_email' as const,
+        name: INTEGRATION_ADAPTERS.workspace_email.name,
+        category: INTEGRATION_ADAPTERS.workspace_email.category,
+        description:
+          'Automatic scheduling invitations and post-demonstration report emails backed by server-side SMTP or Workspace Outbox.',
+        authType: smtpConfigured ? 'SMTP Configured' : 'Workspace Outbox Mode',
+        minimumScopes: [...INTEGRATION_ADAPTERS.workspace_email.minimumScopes],
+        capabilities: INTEGRATION_ADAPTERS.workspace_email.getCapabilities(),
+        operational: true,
+        smtpConfigured,
+        totalDispatches: Number(emailCounts.cnt || 0),
+        preferences: preferences.workspace_email,
+      },
+    ];
+
+    const phase3Integrations = PHASE3_INTEGRATIONS.map((item) => ({
+      ...item,
+      waitlistCount: countsByIntegration[item.id] ?? 0,
+    }));
+
+    const phase3Connections = listPhase3Connections(db);
+    const syncedItems = listSyncedItemsForProvider(db);
+
+    res.json({
+      availableIntegrations,
+      phase3Integrations,
+      phase3Connections,
+      syncedItems,
+      subscriptions: listWaitlistSubscriptions(db, emailQuery),
+      activityLogs: listIntegrationActivityLogs(db, 40),
+    });
+  });
+
+  // OAuth 2.0 Authorization URL Generator for Phase 3 Providers
+  const OAUTH_STATE_COOKIE_OPTIONS = {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none' as const,
+    path: '/auth/callback',
+  };
+
+  const OAUTH_SESSION_COOKIE_OPTIONS = {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none' as const,
+    path: '/',
+  };
+
+  const enforceMutationOriginIfBrowser = (req: express.Request, res: express.Response): boolean => {
+    const originHeader = req.headers.origin;
+    const hasSessionCookie = Boolean(req.cookies?.[SESSION_COOKIE_NAME]);
+    if (hasSessionCookie && originHeader && !isAllowedRequestOrigin(originHeader)) {
+      res.status(403).json({ error: 'Forbidden origin for authenticated integration request.' });
+      return false;
+    }
+    return true;
+  };
+
+  app.get('/api/integrations/oauth/:provider/url', (req, res) => {
+    const provider = String(req.params.provider || '').trim() as Phase3IntegrationId;
+    if (!isPhase3IntegrationId(provider)) {
+      res.status(404).json({ error: 'Integration provider not found.' });
+      return;
+    }
+
+    const preview = buildProviderAuthorizationUrl(provider, 'pending');
+    if (!preview.ok) {
+      res.status(preview.code).json({
+        error: preview.error,
+        missingEnvVars: preview.missingEnvVars,
+        redirectUri: preview.redirectUri,
+      });
+      return;
+    }
+
+    const { state, nonce } = createOAuthState({
+      provider,
+      redirectUri: preview.redirectUri,
+      codeVerifier: preview.codeVerifier,
+    });
+    const built = buildProviderAuthorizationUrl(provider, state);
+    if (!built.ok) {
+      res.status(built.code).json({
+        error: built.error,
+        missingEnvVars: built.missingEnvVars,
+        redirectUri: built.redirectUri,
+      });
+      return;
+    }
+
+    // Re-save codeVerifier matched to actual final URL if PKCE was used
+    if (built.codeVerifier) {
+      const pkceState = createOAuthState({
+        provider,
+        redirectUri: built.redirectUri,
+        codeVerifier: built.codeVerifier,
+      });
+      const rebuilt = buildProviderAuthorizationUrl(provider, pkceState.state);
+      if (rebuilt.ok) {
+        // Keep a single deterministic state + verifier pair
+        const finalState = createOAuthState({
+          provider,
+          redirectUri: rebuilt.redirectUri,
+          codeVerifier: rebuilt.codeVerifier,
+        });
+        const finalBuilt = buildProviderAuthorizationUrl(provider, finalState.state);
+        if (finalBuilt.ok) {
+          res.cookie(STATE_COOKIE_NAME, finalState.nonce, {
+            ...OAUTH_STATE_COOKIE_OPTIONS,
+            maxAge: 10 * 60 * 1000,
+          });
+          res.json({
+            url: finalBuilt.url,
+            redirectUri: finalBuilt.redirectUri,
+            provider,
+          });
+          return;
+        }
+      }
+    }
+
+    res.cookie(STATE_COOKIE_NAME, nonce, {
+      ...OAUTH_STATE_COOKIE_OPTIONS,
+      maxAge: 10 * 60 * 1000,
+    });
+
+    res.json({
+      url: built.url,
+      redirectUri: built.redirectUri,
+      provider,
+    });
+  });
+
+  // OAuth 2.0 Callback Handler (both with and without trailing slash)
+  app.get(
+    ['/auth/callback', '/auth/callback/', '/auth/callback/:provider', '/auth/callback/:provider/'],
+    async (req, res) => {
+      const oauthError = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
+      const oauthErrorDesc =
+        typeof req.query['error_description'] === 'string' ? req.query['error_description'] : undefined;
+      const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
+      const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
+      const stateNonce = req.cookies?.[STATE_COOKIE_NAME] as string | undefined;
+
+      res.clearCookie(STATE_COOKIE_NAME, OAUTH_STATE_COOKIE_OPTIONS);
+
+      const consumed = consumeOAuthState(state, stateNonce);
+      if (!consumed.ok) {
+        res
+          .status(400)
+          .type('html')
+          .send(renderOAuthCallbackHtml(false, 'unknown', oauthErrorDesc || oauthError || consumed.reason));
+        return;
+      }
+
+      const { provider, redirectUri, codeVerifier } = consumed.entry;
+      if (oauthError || !code) {
+        res
+          .status(400)
+          .type('html')
+          .send(
+            renderOAuthCallbackHtml(
+              false,
+              provider,
+              oauthErrorDesc || oauthError || 'Authorization code missing from callback.'
+            )
+          );
+        return;
+      }
+
+      try {
+        const result = await completeProviderOAuthCallback(db, {
+          provider,
+          code,
+          redirectUri,
+          codeVerifier,
+        });
+        if (!result.ok) {
+          res.status(400).type('html').send(renderOAuthCallbackHtml(false, provider, result.error));
+          return;
+        }
+
+        const existingSid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+        const nextSid = saveOAuthSessionProvider(existingSid, provider, result.accountLabel);
+        res.cookie(SESSION_COOKIE_NAME, nextSid, {
+          ...OAUTH_SESSION_COOKIE_OPTIONS,
+          maxAge: 7 * 24 * 60 * 60 * 1000,
+        });
+
+        broadcastWs('integration:subscription_updated', {
+          action: 'connected',
+          provider,
+          accountLabel: result.accountLabel,
+        });
+
+        res.status(200).type('html').send(renderOAuthCallbackHtml(true, provider));
+      } catch (err) {
+        console.error(`[MetaMate OAuth] Callback error for ${provider}:`, err);
+        // Never return 502/503/504 from callback — Nginx preview intercepts them with warmup.html
+        res
+          .status(500)
+          .type('html')
+          .send(
+            renderOAuthCallbackHtml(
+              false,
+              provider,
+              err instanceof Error ? err.message : 'OAuth token exchange failed.'
+            )
+          );
+      }
+    }
+  );
+
+  app.post('/api/integrations/notify', (req, res) => {
+    const body = req.body || {};
+    const integrationId = String(body.integrationId || '').trim();
+    const email = String(body.email || '').trim();
+
+    const result = subscribeToPhase3Integration(db, { integrationId, email });
+    if (!result.ok) {
+      res.status(result.code).json({ error: result.error });
+      return;
+    }
+
+    appendAuditLog(db, {
+      actor: result.subscription.email,
+      actorRole: getRequestRole(req),
+      originType: 'Human Verified',
+      action: `Subscribed to Phase 3 notifications for ${result.subscription.integrationName}`,
+      entityType: 'integration_subscription',
+      entityId: result.subscription.id,
+      outcome: 'Persisted in SQLite',
+    });
+
+    broadcastWs('integration:subscription_updated', {
+      action: 'subscribed',
+      subscription: result.subscription,
+    });
+
+    res.status(201).json({ subscription: result.subscription });
+  });
+
+  app.delete('/api/integrations/notify', (req, res) => {
+    const body = req.body || {};
+    const id = typeof req.query.id === 'string' ? req.query.id : typeof body.id === 'string' ? body.id : undefined;
+    const integrationId =
+      typeof req.query.integrationId === 'string'
+        ? req.query.integrationId
+        : typeof body.integrationId === 'string'
+          ? body.integrationId
+          : undefined;
+    const email =
+      typeof req.query.email === 'string'
+        ? req.query.email
+        : typeof body.email === 'string'
+          ? body.email
+          : undefined;
+
+    const result = unsubscribeFromPhase3Integration(db, { id, integrationId, email });
+    if (!result.ok) {
+      res.status(result.code).json({ error: result.error });
+      return;
+    }
+
+    appendAuditLog(db, {
+      actor: result.subscription.email,
+      actorRole: getRequestRole(req),
+      originType: 'Human Verified',
+      action: `Unsubscribed from Phase 3 notifications for ${result.subscription.integrationName}`,
+      entityType: 'integration_subscription',
+      entityId: result.subscription.id,
+      outcome: 'Unsubscribed in SQLite',
+    });
+
+    broadcastWs('integration:subscription_updated', {
+      action: 'unsubscribed',
+      subscription: result.subscription,
+    });
+
+    res.json({ ok: true, subscription: result.subscription });
+  });
+
+  app.put('/api/integrations/available/:id/settings', (req, res) => {
+    const integrationId = String(req.params.id || '').trim() as AvailableIntegrationId;
+    if (!['google_calendar', 'google_meet', 'workspace_email'].includes(integrationId)) {
+      res.status(404).json({ error: 'Available integration not found.' });
+      return;
+    }
+
+    const body = req.body || {};
+    const updated = updateAvailableIntegrationPreferences(
+      db,
+      integrationId,
+      {
+        syncIntervalMinutes: body.syncIntervalMinutes,
+        autoImportMeetLinks: body.autoImportMeetLinks,
+        readOnlyScopeEnforced: body.readOnlyScopeEnforced,
+        autoSendInvites: body.autoSendInvites,
+        autoSendReports: body.autoSendReports,
+      },
+      String(body.actor || 'Workspace Operator')
+    );
+
+    if (integrationId === 'google_meet' && (body.autoAttendEnabled !== undefined || body.requireHumanApproval !== undefined)) {
+      const currentSettings = getAgentSettingsRow();
+      const nextAutoAttend =
+        body.autoAttendEnabled !== undefined ? Boolean(body.autoAttendEnabled) : currentSettings.autoAttendEnabled;
+      const nextRequireApproval =
+        body.requireHumanApproval !== undefined
+          ? Boolean(body.requireHumanApproval)
+          : currentSettings.requireHumanApproval;
+      db.prepare(
+        `UPDATE agent_settings SET auto_attend_enabled = ?, require_human_approval = ?, updated_at = ? WHERE id = 1`
+      ).run(nextAutoAttend ? 1 : 0, nextRequireApproval ? 1 : 0, nowIso());
+      broadcastWs('agent:settings_updated', getAgentSettingsRow());
+    }
+
+    res.json({ preferences: updated });
+  });
+
+  // Phase 3 Integration Management: Settings, Sync, Disconnect, and Real Outbound Actions
+  app.put('/api/integrations/phase3/:id/settings', (req, res) => {
+    if (!enforceMutationOriginIfBrowser(req, res)) return;
+    const provider = String(req.params.id || '').trim() as Phase3IntegrationId;
+    if (!isPhase3IntegrationId(provider)) {
+      res.status(404).json({ error: 'Integration not found.' });
+      return;
+    }
+    const body = req.body || {};
+    const connection = updatePhase3ConnectionSettings(
+      db,
+      provider,
+      {
+        permissions: body.permissions,
+        syncIntervalMinutes: body.syncIntervalMinutes,
+        autoSyncEnabled: body.autoSyncEnabled,
+        defaultTargetId: body.defaultTargetId,
+        defaultTargetLabel: body.defaultTargetLabel,
+      },
+      String(body.actor || 'Workspace Operator')
+    );
+    broadcastWs('integration:subscription_updated', { action: 'settings_updated', provider });
+    res.json({ connection });
+  });
+
+  app.post('/api/integrations/phase3/:id/sync', async (req, res) => {
+    if (!enforceMutationOriginIfBrowser(req, res)) return;
+    const provider = String(req.params.id || '').trim() as Phase3IntegrationId;
+    if (!isPhase3IntegrationId(provider)) {
+      res.status(404).json({ error: 'Integration not found.' });
+      return;
+    }
+    try {
+      const result = await syncProviderResources(
+        db,
+        provider,
+        String(req.body?.actor || 'Workspace Operator')
+      );
+      broadcastWs('integration:subscription_updated', { action: 'synced', provider });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Synchronization failed.',
+      });
+    }
+  });
+
+  app.post('/api/integrations/phase3/:id/disconnect', (req, res) => {
+    if (!enforceMutationOriginIfBrowser(req, res)) return;
+    const provider = String(req.params.id || '').trim() as Phase3IntegrationId;
+    if (!isPhase3IntegrationId(provider)) {
+      res.status(404).json({ error: 'Integration not found.' });
+      return;
+    }
+    const actor = String(req.body?.actor || 'Workspace Operator');
+    disconnectPhase3Provider(db, provider, actor);
+    removeOAuthSessionProvider(req.cookies?.[SESSION_COOKIE_NAME], provider);
+    appendAuditLog(db, {
+      actor,
+      actorRole: getRequestRole(req),
+      originType: 'Human Verified',
+      action: `Disconnected ${PHASE3_PROVIDER_SPECS[provider].name} OAuth account`,
+      entityType: 'integration_connection',
+      entityId: provider,
+      outcome: 'Tokens cleared in SQLite',
+    });
+    broadcastWs('integration:subscription_updated', { action: 'disconnected', provider });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/integrations/phase3/salesforce/push', async (req, res) => {
+    if (!enforceMutationOriginIfBrowser(req, res)) return;
+    try {
+      const result = await pushQualificationToSalesforce(db, req.body || {});
+      broadcastWs('integration:subscription_updated', { action: 'salesforce_pushed' });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Salesforce push failed.' });
+    }
+  });
+
+  app.post('/api/integrations/phase3/hubspot/sync-contact', async (req, res) => {
+    if (!enforceMutationOriginIfBrowser(req, res)) return;
+    try {
+      const result = await syncEngagementToHubSpot(db, req.body || {});
+      broadcastWs('integration:subscription_updated', { action: 'hubspot_synced' });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'HubSpot sync failed.' });
+    }
+  });
+
+  app.post('/api/integrations/phase3/slack/post', async (req, res) => {
+    if (!enforceMutationOriginIfBrowser(req, res)) return;
+    try {
+      const result = await postBriefToSlack(db, req.body || {});
+      broadcastWs('integration:subscription_updated', { action: 'slack_posted' });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Slack dispatch failed.' });
+    }
+  });
+
+  app.post('/api/integrations/phase3/zoom/import-meeting', async (req, res) => {
+    if (!enforceMutationOriginIfBrowser(req, res)) return;
+    try {
+      const result = await importZoomMeetingIntoScheduler(db, {
+        zoomMeetingId: String(req.body?.zoomMeetingId || ''),
+        actor: String(req.body?.actor || 'Workspace Operator'),
+        broadcastWs,
+      });
+      broadcastWs('integration:subscription_updated', { action: 'zoom_imported' });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Zoom meeting import failed.' });
+    }
+  });
+
+  app.post('/api/integrations/phase3/linear/create-issue', async (req, res) => {
+    if (!enforceMutationOriginIfBrowser(req, res)) return;
+    try {
+      const result = await createLinearIssueFromFeedback(db, req.body || {});
+      broadcastWs('integration:subscription_updated', { action: 'linear_issue_created' });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Linear issue creation failed.' });
+    }
   });
 
   // -------------------------------------------------------------------------
@@ -2247,51 +3252,73 @@ async function createServer() {
 
       const ttsAi = getTtsClient();
       const started = Date.now();
-      const response = await ttsAi.models.generateContent({
-        model: GEMINI_MODELS.tts,
-        contents: [
-          {
-            role: 'user',
-            parts: [
+      const { result: ttsAudio } = await executeGeminiWithModelFallback({
+        db,
+        operation: 'promo_video_tts',
+        task: 'tts',
+        invoke: async (model) => {
+          const response = await ttsAi.models.generateContent({
+            model,
+            contents: [
               {
-                text,
-                speechMetadata: {
-                  style,
-                },
+                role: 'user',
+                parts: [
+                  {
+                    text,
+                    speechMetadata: { style },
+                  },
+                ],
               },
             ],
-          },
-        ],
-        config: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName },
+            config: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName },
+                },
+              },
             },
-          },
+          });
+
+          const part = response.candidates?.[0]?.content?.parts?.[0];
+          const rawB64 = part?.inlineData?.data;
+          const rawMime = part?.inlineData?.mimeType || 'audio/wav';
+          if (!rawB64) {
+            throw new Error('Gemini TTS returned empty audio.');
+          }
+          if (rawMime.toLowerCase().includes('l16') || rawMime.toLowerCase().includes('pcm')) {
+            const pcm = Buffer.from(rawB64, 'base64');
+            const wavHdr = Buffer.alloc(44);
+            wavHdr.write('RIFF', 0);
+            wavHdr.writeUInt32LE(36 + pcm.length, 4);
+            wavHdr.write('WAVE', 8);
+            wavHdr.write('fmt ', 12);
+            wavHdr.writeUInt32LE(16, 16);
+            wavHdr.writeUInt16LE(1, 20);
+            wavHdr.writeUInt16LE(1, 22);
+            wavHdr.writeUInt32LE(24000, 24);
+            wavHdr.writeUInt32LE(48000, 28);
+            wavHdr.writeUInt16LE(2, 32);
+            wavHdr.writeUInt16LE(16, 34);
+            wavHdr.write('data', 36);
+            wavHdr.writeUInt32LE(pcm.length, 40);
+            return {
+              audioBase64: Buffer.concat([wavHdr, pcm]).toString('base64'),
+              mimeType: 'audio/wav',
+            };
+          }
+          return {
+            audioBase64: rawB64,
+            mimeType: rawMime,
+          };
         },
       });
 
-      const part = response.candidates?.[0]?.content?.parts?.[0];
-      const audioBase64 = part?.inlineData?.data;
-      const mimeType = part?.inlineData?.mimeType || 'audio/wav';
       const latencyMs = Date.now() - started;
 
-      if (!audioBase64) {
-        res.status(502).json({ error: 'Gemini TTS returned empty audio.' });
-        return;
-      }
-
-      recordAiUsage(db, {
-        operation: 'promo_video_tts',
-        model: GEMINI_MODELS.tts,
-        latencyMs,
-        status: 'ok',
-      });
-
       res.json({
-        audioBase64,
-        mimeType,
+        audioBase64: ttsAudio.audioBase64,
+        mimeType: ttsAudio.mimeType,
         voiceName,
         latencyMs,
       });
@@ -2307,6 +3334,100 @@ async function createServer() {
       res.status(500).json({ error: msg });
     }
   });
+
+  app.get('/api/promo-video/ready-status', (_req, res) => {
+    const mp4Path = path.resolve(process.cwd(), 'public', 'assets', 'metamate-saas-commercial.mp4');
+    if (fs.existsSync(mp4Path)) {
+      const stat = fs.statSync(mp4Path);
+      res.json({
+        available: stat.size > 10_000,
+        sizeBytes: stat.size,
+        downloadUrl: '/api/promo-video/ready-mp4',
+        previewUrl: '/assets/metamate-saas-commercial.mp4',
+      });
+    } else {
+      res.json({ available: false, sizeBytes: 0, downloadUrl: null, previewUrl: null });
+    }
+  });
+
+  app.get('/api/promo-video/ready-mp4', (_req, res) => {
+    const mp4Path = path.resolve(process.cwd(), 'public', 'assets', 'metamate-saas-commercial.mp4');
+    if (!fs.existsSync(mp4Path)) {
+      res.status(404).json({ error: 'Pre-rendered MP4 commercial is not generated yet.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Content-Disposition', 'attachment; filename="metamate-saas-commercial.mp4"');
+    res.sendFile(mp4Path);
+  });
+
+  app.post(
+    '/api/promo-video/convert-mp4',
+    express.raw({ type: ['video/webm', 'application/octet-stream'], limit: '150mb' }),
+    async (req, res) => {
+      const buf = req.body as Buffer;
+      if (!Buffer.isBuffer(buf) || buf.length < 1000) {
+        res.status(400).json({ error: 'Valid recorded video binary is required.' });
+        return;
+      }
+
+      const os = await import('node:os');
+      const { execFile } = await import('node:child_process');
+      const tmpId = `mm-ad-${crypto.randomUUID().slice(0, 8)}`;
+      const inFile = path.join(os.tmpdir(), `${tmpId}.webm`);
+      const outFile = path.join(os.tmpdir(), `${tmpId}.mp4`);
+
+      try {
+        fs.writeFileSync(inFile, buf);
+        await new Promise<void>((resolve, reject) => {
+          execFile(
+            'ffmpeg',
+            [
+              '-y',
+              '-i',
+              inFile,
+              '-c:v',
+              'libx264',
+              '-preset',
+              'veryfast',
+              '-crf',
+              '20',
+              '-pix_fmt',
+              'yuv420p',
+              '-c:a',
+              'aac',
+              '-b:a',
+              '192k',
+              '-movflags',
+              '+faststart',
+              outFile,
+            ],
+            { timeout: 120_000 },
+            (err) => {
+              if (err) reject(err);
+              else resolve();
+            }
+          );
+        });
+
+        const mp4Bytes = fs.readFileSync(outFile);
+        res.setHeader('Content-Type', 'video/mp4');
+        res.setHeader('Content-Disposition', 'attachment; filename="metamate-saas-ad.mp4"');
+        res.send(mp4Bytes);
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Unable to convert recorded ad to MP4.',
+        });
+      } finally {
+        try {
+          if (fs.existsSync(inFile)) fs.unlinkSync(inFile);
+        } catch {}
+        try {
+          if (fs.existsSync(outFile)) fs.unlinkSync(outFile);
+        } catch {}
+      }
+    }
+  );
 
   // Mount Vite middleware in dev or serve dist/ in production
   const httpServer = http.createServer(app);
@@ -2336,6 +3457,8 @@ async function createServer() {
           calendarEvents: calRows.map(mapCalendarRow),
           logs: logRows.map(mapEventLogRow),
           agentConfig: getAgentSettingsRow(),
+          humanJoinRequests: listHumanJoinRequests(db, 40),
+          emailDispatches: listEmailDispatches(db, undefined, 40),
         },
         timestamp: nowIso(),
       })
